@@ -15,7 +15,7 @@ Engine(client, bus, clock=None, id_factory=None):
 Engine 内所有 time.time()/time.sleep()/now_ms() 改走 clock; 假时钟下睡眠表现为被记录的 sleep 调用 + 前进时间, 不真实阻塞。
 
 ## 必须覆盖的断言
-1. 剩余 30s 时出现一次粗睡(sleep 值落在 remaining-8 与 remaining-5 之间), 不是 0.01 级细睡。
+1. 剩余 30s 时出现一次粗睡(sleep 值 = min(remaining-5, 8), 即 8s), 睡醒后剩余落在 [remaining-8, remaining-5] 区间, 不是 0.01 级细睡。
 2. 剩余 0.8s 时出现 0.01 级细睡, 细睡次数 >= 1。
 3. 假时钟推进超过 45s 后 ts.sync 再次被调用(rounds=3)。
 4. 假时钟下 timed 模式端到端真实耗时 < 1s, status 轨迹与 T1 一致。
