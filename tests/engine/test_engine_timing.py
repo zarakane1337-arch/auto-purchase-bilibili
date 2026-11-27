@@ -10,6 +10,7 @@ import re
 import time
 import unittest
 
+from core.bili import OrderFailure
 from core.engine import Engine
 from tests.support.fake_client import FakeClient, FakeTimeSync, RecordingBus
 from tests.support.fake_clock import FakeClock
@@ -123,7 +124,7 @@ class FakeClockEndToEndTest(unittest.TestCase):
 
         self.assertEqual(task.status, "success")
         self.assertEqual(task.order_id, "ORDER-1")
-        self.assertEqual(client.count("create_order"), 1)
+        self.assertEqual(client.count("submit_order"), 1)
         self.assertEqual(
             bus.statuses(task.id),
             ["preparing", "waiting", "firing", "success"],
@@ -155,7 +156,7 @@ class MonitorModeClockTest(unittest.TestCase):
 class FireRetryClockTest(unittest.TestCase):
     def test_order_retry_interval_goes_through_injected_clock(self):
         clock = FakeClock()
-        client = FakeClient(order_script=[{"errno": -1, "msg": "接口繁忙，请稍后再试"}])
+        client = FakeClient(submit_script=[OrderFailure("retry", -1, "接口繁忙，请稍后再试")])
         engine = Engine(client, RecordingBus(), clock=clock)
 
         started = time.time()
@@ -164,7 +165,7 @@ class FireRetryClockTest(unittest.TestCase):
         elapsed = time.time() - started
 
         self.assertEqual(task.status, "failed", "一直未成单的任务最终落 failed")
-        self.assertGreaterEqual(client.count("create_order"), 2, "失败后必须继续重试")
+        self.assertGreaterEqual(client.count("submit_order"), 2, "失败后必须继续重试")
         self.assertIn(0.05, clock.recorded(), "重试间隔必须走注入时钟，记录=%r" % (clock.recorded(),))
         self.assertLess(elapsed, 1.0, "假时钟下重试退避不得真实阻塞（实际 %.2fs）" % elapsed)
 

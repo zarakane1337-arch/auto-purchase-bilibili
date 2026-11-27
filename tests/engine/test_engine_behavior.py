@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 
-from core.bili import BiliError
+from core.bili import OrderFailure
 from core.engine import Engine
 from tests.support.fake_client import FakeClient, RecordingBus
 
@@ -102,7 +102,7 @@ class NowModeTest(unittest.TestCase):
 
     def test_errno_zero_without_order_id_is_not_success(self):
         bus = RecordingBus()
-        client = FakeClient(order_script=[{"errno": 0, "data": {}}])
+        client = FakeClient(submit_script=[OrderFailure("risk", 0, "返回成功但无订单号（疑似风控拦截）")])
         engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now", fire_seconds=1, retry_ms=50))
@@ -121,39 +121,39 @@ class NowModeTest(unittest.TestCase):
         wait_done(engine, task)
 
         self.assertEqual(task.status, "success")
-        self.assertEqual(client.count("create_order"), 1, "单订单模式下并发 worker 也只能提交一次")
+        self.assertEqual(client.count("submit_order"), 1, "单订单模式下并发 worker 也只能提交一次")
 
 
 class CancelTest(unittest.TestCase):
     def test_stop_halts_further_submissions_and_marks_stopped(self):
         gate = threading.Event()
-        client = FakeClient(order_gate=gate, order_script=[{"errno": -1, "msg": "接口繁忙，请稍后再试"}])
+        client = FakeClient(order_gate=gate, submit_script=[OrderFailure("retry", -1, "接口繁忙，请稍后再试")])
         engine = Engine(client, RecordingBus())
 
         task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=5, retry_ms=50))
-        wait_for(lambda: client.count("create_order") >= 1, 5, "第一次 create_order")
+        wait_for(lambda: client.count("submit_order") >= 1, 5, "第一次 submit_order")
 
         self.assertTrue(engine.stop(task.id), "stop 应能找到正在跑的任务")
         gate.set()
         wait_done(engine, task)
 
         self.assertEqual(task.status, "stopped")
-        self.assertEqual(client.count("create_order"), 1, "按下停止后不得再发出 create_order")
+        self.assertEqual(client.count("submit_order"), 1, "按下停止后不得再发出 submit_order")
 
 
 class BackoffTest(unittest.TestCase):
     def test_risk_control_backoff_never_shrinks(self):
-        client = FakeClient(order_script=[BiliError(-412, "请求过于频繁，请稍后再试")])
+        client = FakeClient(submit_script=[OrderFailure("risk", -412, "请求过于频繁，请稍后再试")])
         engine = Engine(client, RecordingBus())
 
         task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=6, retry_ms=50))
         try:
-            wait_for(lambda: client.count("create_order") >= 3, 6, "三次下单尝试")
+            wait_for(lambda: client.count("submit_order") >= 3, 6, "三次下单尝试")
         finally:
             engine.stop(task.id)
         wait_done(engine, task)
 
-        times = [c.at for c in client.calls_to("create_order")[:3]]
+        times = [c.at for c in client.calls_to("submit_order")[:3]]
         self.assertEqual(len(times), 3)
         gap1 = times[1] - times[0]
         gap2 = times[2] - times[1]
