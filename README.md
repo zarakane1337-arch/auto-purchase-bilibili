@@ -353,6 +353,22 @@ data/                  运行时数据（自动生成，已 gitignore）
 
 ---
 
+## 打包
+
+普通用户不需要这一步，直接运行 `dist\auto-purchase-setup-<版本>.exe` 双击安装即可（免管理员权限，装到 `%LOCALAPPDATA%\Programs\auto-purchase`，自带 Python 运行时，目标机无需预装任何环境）。
+
+自己重新构建（需要 Windows 10+ 与 Inno Setup 6.5+，脚本会自动用 winget 装；若 PowerShell 提示「无法加载脚本」，先执行 `Set-ExecutionPolicy -Scope Process Bypass`）：
+
+```powershell
+.\build.ps1                # 全自动：装 Inno Setup → 下载并校验 embeddable 包 → 打 _pth 补丁 → 编译安装包
+.\build.ps1 -SkipCompile   # 只重建 build\stage，不编译安装包
+.\build.ps1 -Clean         # 先清空 build\stage 再暂存
+```
+
+产物在 `dist\auto-purchase-setup-<版本>.exe`（约 11 MB，其中 12 MB 的运行时压缩后占大头）。版本号自动取自 `core/__init__.py`；`data\`、`__pycache__\`、`.git\` 不会进包；安装包未做数字签名，首次运行会出现 SmartScreen 的「未知发布者」，选择「仍要运行」即可。设计与取舍见 `docs/adr/0002-inno-setup-embeddable-python.md`。
+
+---
+
 ## 许可
 
 MIT。**注意：MIT 许可证只涉及代码版权，不免除任何人遵守平台协议与法律法规的义务。**

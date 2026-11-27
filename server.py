@@ -33,6 +33,8 @@ from core.util import EventBus, fmt_time, mask_id, now_ms  # noqa: E402
 
 WEB_DIR = os.path.join(ROOT, "web")
 DATA_DIR = os.path.join(ROOT, "data")
+LOG_PATH = os.path.join(DATA_DIR, "app.log")
+LOG_MAX_BYTES = 2 * 1024 * 1024
 
 BUS = EventBus()
 STORE = Store(os.path.join(DATA_DIR, "state.json"))
@@ -50,6 +52,63 @@ CONTENT_TYPES = {
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
 }
+
+
+class _Tee:
+    """把控制台输出同时写进 data/app.log：窗口最小化或被关掉后，日志仍然在。"""
+
+    def __init__(self, stream, handle):
+        self._stream = stream
+        self._handle = handle
+
+    def write(self, data):
+        if self._stream is not None:
+            try:
+                self._stream.write(data)
+            except (OSError, ValueError):
+                pass
+        try:
+            self._handle.write(data)
+        except (OSError, ValueError):
+            pass
+        return len(data)
+
+    def flush(self):
+        for target in (self._stream, self._handle):
+            if target is not None:
+                try:
+                    target.flush()
+                except (OSError, ValueError):
+                    pass
+
+    def isatty(self):
+        stream = self._stream
+        return bool(stream is not None and getattr(stream, "isatty", lambda: False)())
+
+
+LOG_HANDLE = None
+
+
+def install_log_mirror() -> None:
+    """启动时调用一次：stdout/stderr 双写到 data/app.log，超过 2 MB 轮转一个 .1。"""
+    global LOG_HANDLE
+    if LOG_HANDLE is not None:
+        return
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+                os.replace(LOG_PATH, LOG_PATH + ".1")
+        except OSError:
+            pass
+        LOG_HANDLE = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        # 目录不可写就退化成只有控制台输出，不影响主流程
+        return
+    if sys.stdout is not None:
+        sys.stdout = _Tee(sys.stdout, LOG_HANDLE)
+    if sys.stderr is not None:
+        sys.stderr = _Tee(sys.stderr, LOG_HANDLE)
 
 
 def log_console(msg: str) -> None:
@@ -432,6 +491,7 @@ def main() -> None:
     args = ap.parse_args()
 
     os.makedirs(DATA_DIR, exist_ok=True)
+    install_log_mirror()
     url = "http://%s:%d/" % (args.host, args.port)
     try:
         httpd = Server((args.host, args.port), Handler)
@@ -454,6 +514,7 @@ def main() -> None:
     print(" bilibili 会员购 · 自动抢票 WebUI")
     print(" 地址：%s" % url)
     print(" 数据：%s" % os.path.join(DATA_DIR, "state.json"))
+    print(" 日志：%s" % LOG_PATH)
     print(" 停止：Ctrl + C")
     print("-" * 56)
     print(" 本程序仅供学习参考使用，不得用于商业用途或实际抢票。")

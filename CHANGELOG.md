@@ -17,9 +17,15 @@
 - 前端观演人多选：复选框列表 +「已选 N/6」+ 满 6 禁用 + 限购/邮寄提示；移除「购买数量」输入
 - `docs/adr/0001-single-order-multi-buyer.md`：记录「单订单原子」与「多单并抢」的取舍
 - `GLOSSARY.md`：观演人库 / 任务观演人 / 单订单多观演人 / 拿齐语义 / 胜者
+- **Inno Setup 安装包**：`build.ps1` + `packaging/auto-purchase.iss`，随附 Python 3.14 embeddable 运行时，每用户安装到 `{localappdata}\Programs\auto-purchase`，全程免管理员权限
+- `packaging/LICENSE.txt`：安装向导的许可协议页（七节中文免责声明，必须点「我接受」才能继续）
+- `docs/adr/0002-inno-setup-embeddable-python.md` 与 `GLOSSARY.md`「部署」三条：记录打包路线与取舍
+- `data/app.log`：stdout/stderr 全量镜像落盘（含启动横幅与端口占用等失败信息），超过 2 MB 轮转为 `app.log.1`
 
 ### 变更
 
+- `run.bat` 改为三级探测：`..\runtime\python.exe`（安装布局）→ `runtime\python.exe`（运行时同级布局）→ 系统 `python` / `py -3`（开发模式），并校验 Python >= 3.10，退出时停留以便看报错
+- `.gitattributes` 固定 `.bat` / `.cmd` / `.ps1` / `.iss` / `.isl` 为 CRLF（LF 的批处理会被 cmd 判为「命令语法不正确」）
 - `/api/task` 接受 `buyers` 数组（旧的单数 `buyer` 仍兼容，两者并存以 `buyers` 为准）
 - 邮寄模式收货人：`addr_name`/`addr_tel` 优先，空则回落第一位任务观演人
 - `README.md` 同步更新：功能表、使用流程、参数表、HTTP 接口、FAQ

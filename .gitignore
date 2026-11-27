@@ -56,7 +56,6 @@ tmp/
 *.orig
 *.swp
 *~
-docs/
 
 # ------------------------------------------------------------
 # 编辑器 / IDE
@@ -75,3 +74,7 @@ Thumbs.db
 ehthumbs.db
 desktop.ini
 $RECYCLE.BIN/
+
+# 构建产物（build.ps1）
+build/
+dist/
