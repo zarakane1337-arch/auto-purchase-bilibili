@@ -55,12 +55,27 @@ class Resp:
         return out
 
 
-class HostClient:
-    """单个 host 的 keep-alive 连接池。"""
+DEFAULT_PORTS = {"https": 443, "http": 80}
 
-    def __init__(self, host: str, port: int = 443, pool_size: int = 16, timeout: float = 12.0):
+
+class HostClient:
+    """单个 host 的 keep-alive 连接池。
+
+    scheme / host / port 可注入，默认值与线上完全一致（https + 真实域名 + 443）；
+    测试时指向本地桩：HostClient("127.0.0.1", port=12345, scheme="http")。
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        pool_size: int = 16,
+        timeout: float = 12.0,
+        scheme: str = "https",
+    ):
         self.host = host
-        self.port = port
+        self.scheme = str(scheme or "https").strip().lower()
+        self.port = int(port) if port is not None else DEFAULT_PORTS.get(self.scheme, 443)
         self.pool_size = pool_size
         self.timeout = timeout
         self._pool: list = []
@@ -68,7 +83,7 @@ class HostClient:
 
     # ---------- 连接管理 ----------
     def _connect(self):
-        if self.port == 443:
+        if self.scheme == "https":
             return http.client.HTTPSConnection(
                 self.host, self.port, timeout=self.timeout, context=SSL_CTX
             )
