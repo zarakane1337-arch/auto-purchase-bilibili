@@ -13,7 +13,6 @@ import tempfile
 import time
 import unittest
 
-import core.bili as bili_module
 from core.bili import BiliClient, OrderFailure, OrderSuccess
 from core.store import Store
 from tests.support.fake_show_server import FakeShowServer
@@ -43,15 +42,14 @@ class SubmitOrderCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.store = Store(os.path.join(self._tmp.name, "data.json"))
         self.store.set("cookies", {"SESSDATA": "sess", "bili_jct": "csrf-token"})
-        saved_encode = bili_module.ENCODE
-        self.addCleanup(setattr, bili_module, "ENCODE", saved_encode)
-        bili_module.ENCODE = "json"
+        # 请求编码在构造期给定, 用例不受环境变量 BILI_ENCODE 影响
         self.client = BiliClient(
             self.store,
             None,
             scheme="http",
             show_host=self.server.host,
             show_port=self.server.port,
+            encode="json",
         )
         self.client.ts.offset = OFFSET
         self.addCleanup(self.client.show.close_all)

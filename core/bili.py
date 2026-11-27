@@ -29,7 +29,16 @@ REFERER_DETAIL = "https://show.bilibili.com/platform/detail.html?id=%s"
 # 可能被网关判成非浏览器请求（-412），默认用 JSON 提交。
 #   json / jsonobj：application/json，buyer_info / deliver_info 为嵌套对象；
 #   form          ：application/x-www-form-urlencoded，这两字段为 JSON 字符串（浏览器原生）。
-ENCODE = os.environ.get("BILI_ENCODE", "json").strip().lower()
+DEFAULT_ENCODE = "json"
+
+
+def default_encode() -> str:
+    """默认编码：环境变量 BILI_ENCODE > json。
+
+    构造期解析，不在 import 期固化：同一进程里换环境变量、或同一进程里跑两种
+    编码的客户端都能各自生效，测试也不必再改写模块全局。
+    """
+    return str(os.environ.get("BILI_ENCODE") or DEFAULT_ENCODE).strip().lower() or DEFAULT_ENCODE
 
 
 class BiliError(Exception):
@@ -243,6 +252,22 @@ _NEED_MANUAL_KW = ("需要人工", "需人工", "人工处理", "风控验证", 
 # 失败类别全集：引擎只认这些字符串，不再认识 errno 与中文文案。
 CATEGORIES = ("risk", "soldout", "need_manual", "auth", "buyer", "limit", "closed", "retry")
 
+# 「立刻停」的类别：账号失效 / 实名不通过 / 超限购 / 项目已结束，重试没有意义。
+FATAL_CATEGORIES = ("auth", "buyer", "limit", "closed")
+
+# 只有风控类别走指数退避：撞冷却时按普通间隔连撞只会把冷却越撞越长。
+BACKOFF_CATEGORIES = ("risk",)
+
+
+def is_fatal(category) -> bool:
+    """该类别是否应当立刻终止任务（引擎只问这一句，不再自己列举类别名）。"""
+    return category in FATAL_CATEGORIES
+
+
+def is_backoff(category) -> bool:
+    """该类别是否按指数退避（其余类别按任务的固定重试间隔）。"""
+    return category in BACKOFF_CATEGORIES
+
 
 def classify_error(code, msg: str) -> str:
     """把下单失败归到 CATEGORIES 之一（全仓库唯一的分类实现）。
@@ -314,6 +339,14 @@ class OrderFailure:
         self.code = code
         self.msg = str(msg or "")
 
+    @classmethod
+    def risk(cls, msg: str = "返回成功但无订单号（疑似风控拦截）", code=0) -> "OrderFailure":
+        """风控类失败：errno=0 但拿不到订单号时由调用方构造。
+
+        类别字面量只住在这一层，引擎不必再写 "risk"。
+        """
+        return cls("risk", code, msg)
+
     def __eq__(self, other):
         if not isinstance(other, OrderFailure):
             return NotImplemented
@@ -338,10 +371,18 @@ class BiliClient:
         scheme: str = "https",
         show_host: str = SHOW_HOST,
         show_port: int | None = None,
+        encode: str | None = None,
     ):
-        """scheme / show_host / show_port 只用于把请求指向本地桩，默认值与线上一致。"""
+        """scheme / show_host / show_port 只用于把请求指向本地桩，默认值与线上一致。
+
+        encode 是下单请求体的编码，构造期解析：显式参数 > BILI_ENCODE > 默认 json。
+        """
         self.store = store
         self.bus = bus
+        if encode is not None and str(encode).strip():
+            self.encode = str(encode).strip().lower()
+        else:
+            self.encode = default_encode()
         self.show = HostClient(show_host, port=show_port, pool_size=24, scheme=scheme)
         self.passport = HostClient(PASSPORT_HOST, pool_size=4)
         self.api = HostClient(API_HOST, pool_size=4)
@@ -537,11 +578,11 @@ class BiliClient:
 
     # ---------- 下单 ----------
     def _order_post(self, path: str, body: dict, project_id, extra_params: dict | None = None):
-        """按 ENCODE 选择 form/JSON 提交；form 模式下补 csrf。"""
+        """按实例的请求编码选择 form/JSON 提交；form 模式下补 csrf。"""
         params = {"project_id": project_id}
         if extra_params:
             params.update(extra_params)
-        if ENCODE in ("json", "jsonobj"):
+        if self.encode in ("json", "jsonobj"):
             return self.show.post(path, params=params, body=body,
                                   headers=self._headers(REFERER_DETAIL % project_id))
         payload = dict(body)
@@ -622,7 +663,7 @@ class BiliClient:
         # 传对象会被网关判成绑定错误（80110374 service error）。
         body["buyer_info"] = json.dumps(buyer_info, ensure_ascii=False, separators=(",", ":"))
         body["deliver_info"] = json.dumps(deliver_info, ensure_ascii=False, separators=(",", ":"))
-        if ENCODE == "jsonobj":
+        if self.encode == "jsonobj":
             # 仅用于排查：老 jsonobj 模式把这两个字段还原成对象。
             body["buyer_info"] = buyer_info
             body["deliver_info"] = deliver_info
@@ -667,9 +708,9 @@ class BiliClient:
         """
         count = _int(count, 1)
         buyer_info = build_buyer_info(buyers)
-        deliver_info = build_deliver_info(
-            deliver_cfg or {}, buyer_info[0] if buyer_info else {})
         try:
+            deliver_info = build_deliver_info(
+                deliver_cfg or {}, buyer_info[0] if buyer_info else {})
             if not token:
                 prep = self.prepare(project_id, screen_id, sku_id, count, extra=extra)
                 token = str(prep.get("token") or prep.get("prepare_token") or "")
@@ -679,6 +720,10 @@ class BiliClient:
             )
         except BiliError as exc:
             return OrderFailure(exc.category, exc.code, exc.msg)
+        except ValueError as exc:
+            # 联系人缺失 / 打码 / 不是 11 位手机号：属于观演人与联系人配置问题，
+            # 换多少次重试都过不了，按 buyer 类别让引擎立刻停。
+            return OrderFailure("buyer", -1, str(exc))
         except Exception as exc:  # noqa: BLE001 - 网络层任何异常都只是「这次没成」
             return OrderFailure("retry", -1, "下单请求异常：%s" % exc)
 
@@ -694,7 +739,7 @@ class BiliClient:
                     or data.get("order_no") or data.get("orderid"))
         if not order_id:
             # errno=0 但拿不到订单号：多半是风控静默拦截，不能当成功。
-            return OrderFailure("risk", code, "返回成功但无订单号（疑似风控拦截）")
+            return OrderFailure.risk(code=code)
 
         pay_money = _int(data.get("pay_money") or _int(price) * count)
         pay_url = order_pay_url(order_id)
@@ -710,21 +755,48 @@ class BiliClient:
         return OrderSuccess(order_id, pay_url, pay_money)
 
 
+def resolve_contact(deliver_cfg: dict | None, buyers) -> dict:
+    """联系人回落与校验的唯一实现。
+
+    收货人（addr_name / addr_tel）优先，空则回落第一位观演人；打码手机号与
+    非 11 位手机号在这里统一抛 ValueError。联系人属于协议约束（deliver_info 的
+    name / tel 必填，顶层 buyer / tel 也用它），所以判定只能有一处；调用方
+    （引擎 / submit_order）只负责决定怎么把这个错报出去。
+    """
+    cfg = deliver_cfg or {}
+    first = {}
+    for b in buyers or []:
+        if isinstance(b, dict):
+            first = b
+            break
+    name = str(cfg.get("addr_name") or "").strip() or str(first.get("name") or "").strip()
+    tel = str(cfg.get("addr_tel") or "").strip() or str(first.get("tel") or "").strip()
+    if not name:
+        raise ValueError("下单需要联系人信息：请填写联系人姓名（电子票也要）")
+    if "*" in tel:
+        raise ValueError("联系人手机号是打码的（%s），请在「联系人手机号」填真实号码" % tel)
+    if not re.fullmatch(r"1\d{10}", tel.replace("-", "").replace(" ", "")):
+        raise ValueError("联系人手机号格式不对：%s（需要 11 位手机号）" % (tel or "空"))
+    return {"name": name, "tel": tel}
+
+
 def build_deliver_info(cfg: dict, buyer: dict) -> dict:
+    """createV2 的 deliver_info：联系人取自 resolve_contact，地址只在邮寄时带上。"""
+    cfg = cfg or {}
+    contact = resolve_contact(cfg, [buyer or {}])
     mode = str(cfg.get("deliver") or "electronic")
-    name = cfg.get("addr_name") or buyer.get("name", "")
-    tel = cfg.get("addr_tel") or buyer.get("tel", "")
     if mode == "express":
         return {
-            "name": name,
-            "tel": tel,
+            "name": contact["name"],
+            "tel": contact["tel"],
             "addr_id": _int(cfg.get("addr_id", 0)),
             "addr": cfg.get("addr", ""),
             "addr_detail": cfg.get("addr_detail", ""),
         }
     # 电子票也要联系人：B 站按项目要求 deliver_info.name / tel 必填，
     # 空串会被拒（"本项目需要联系人信息，请填写姓名及手机号"）。
-    return {"name": name, "tel": tel, "addr_id": 0, "addr": "", "addr_detail": ""}
+    return {"name": contact["name"], "tel": contact["tel"],
+            "addr_id": 0, "addr": "", "addr_detail": ""}
 
 
 MAX_BUYERS = 6
@@ -744,6 +816,45 @@ def build_buyer_info(buyers) -> list:
         "personal_id": b.get("personal_id", ""),
         "id_type": _int(b.get("id_type", 0)),
     } for b in buyers if isinstance(b, dict)]
+
+
+def normalize_task_buyers(buyers, legacy_buyer=None, max_n: int = MAX_BUYERS) -> list:
+    """任务观演人归一化（全仓库唯一实现）。
+
+    规则：单个 dict 包成 list；剔除非 dict 与空 dict；一个都没有时回落老字段
+    legacy_buyer；按 id 去重，再按 personal_id 去重（同一人不同 id 也只留一次）；
+    保持用户勾选顺序；每人 1 张，所以人数上限 max_n 在去重后判定。
+
+    id 为 0 / "" / None 视为「没有 id」（resolve_buyers 给未匹配上的观演人就是
+    id=0），不能拿它去重，否则多个未匹配的观演人会被折叠成一个。
+    """
+    if isinstance(buyers, dict):
+        buyers = [buyers]
+    items = ([b for b in buyers if isinstance(b, dict) and b]
+             if isinstance(buyers, (list, tuple)) else [])
+    if not items and isinstance(legacy_buyer, dict) and legacy_buyer:
+        items = [legacy_buyer]
+
+    out = []
+    seen_ids = set()
+    seen_pids = set()
+    for b in items:
+        bid = b.get("id")
+        key = str(bid).strip() if bid not in (None, "", 0, "0") else ""
+        pid = str(b.get("personal_id") or "").strip().upper()
+        if (key and key in seen_ids) or (pid and pid in seen_pids):
+            continue
+        if key:
+            seen_ids.add(key)
+        if pid:
+            seen_pids.add(pid)
+        out.append(b)
+
+    if not out:
+        raise ValueError("请至少选择一位观演人（从账号同步实名后勾选）")
+    if len(out) > max_n:
+        raise ValueError("单订单最多 %d 位观演人" % max_n)
+    return out
 
 
 def order_pay_url(order_id) -> str:

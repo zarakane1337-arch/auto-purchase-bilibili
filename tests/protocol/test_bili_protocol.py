@@ -12,7 +12,6 @@ import tempfile
 import time
 import unittest
 
-import core.bili as bili_module
 from core.bili import (
     BiliClient,
     build_deliver_info,
@@ -43,19 +42,22 @@ class StubbedClientCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.store = Store(os.path.join(self._tmp.name, "data.json"))
         self.store.set("cookies", {"SESSDATA": "sess", "bili_jct": "csrf-token"})
-        # 用例不受环境变量 BILI_ENCODE 影响: 默认分支固定按 json 断言
-        saved_encode = bili_module.ENCODE
-        self.addCleanup(setattr, bili_module, "ENCODE", saved_encode)
-        bili_module.ENCODE = "json"
-        self.client = BiliClient(
+        # 请求编码在构造期给定, 用例不受环境变量 BILI_ENCODE 影响
+        self.client = self.make_client(encode="json")
+
+    def make_client(self, **kwargs) -> BiliClient:
+        """指向本地桩的真实客户端; 编码等选项走构造参数, 不改写模块全局。"""
+        client = BiliClient(
             self.store,
             None,
             scheme="http",
             show_host=self.server.host,
             show_port=self.server.port,
+            **kwargs,
         )
-        self.client.ts.offset = OFFSET
-        self.addCleanup(self.client.show.close_all)
+        client.ts.offset = OFFSET
+        self.addCleanup(client.show.close_all)
+        return client
 
     def in_calibrated_window(self, fn):
         """在调用前后取校准时间窗口, 返回 (结果, lo_ms, hi_ms)。"""
@@ -197,20 +199,16 @@ class BuyerListTest(StubbedClientCase):
 
 
 class EncodeBranchTest(StubbedClientCase):
-    def setUp(self):
-        super().setUp()
-        saved = bili_module.ENCODE
-        self.addCleanup(setattr, bili_module, "ENCODE", saved)
-
-    def _create(self):
+    def _create(self, encode: str):
+        client = self.make_client(encode=encode)
         buyer = self.sample_buyers()[0]
-        self.client.create_order(100, 200, 300, 1, 5000, [buyer],
-                                 build_deliver_info({}, buyer), "tok")
+        client.create_order(100, 200, 300, 1, 5000, [buyer],
+                            build_deliver_info({}, buyer), "tok")
+        return client
 
     def test_json_branch_keeps_fields_as_strings(self):
-        bili_module.ENCODE = "json"
         self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": 1}})
-        self._create()
+        self._create("json")
         req = self.server.last_request(CREATE_V2)
         self.assertTrue(req.header("Content-Type").startswith("application/json"))
         body = req.json()
@@ -218,9 +216,8 @@ class EncodeBranchTest(StubbedClientCase):
         self.assertIsInstance(body["deliver_info"], str)
 
     def test_form_branch_adds_csrf_and_keeps_fields_as_strings(self):
-        bili_module.ENCODE = "form"
         self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": 1}})
-        self._create()
+        self._create("form")
         req = self.server.last_request(CREATE_V2)
         self.assertTrue(
             req.header("Content-Type").startswith("application/x-www-form-urlencoded")
