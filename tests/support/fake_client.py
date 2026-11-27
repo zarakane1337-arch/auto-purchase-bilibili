@@ -112,6 +112,7 @@ class FakeClient:
         stock_script: list | None = None,
         offset: float = 0.0,
         rtt: float = 0.012,
+        order_gate: threading.Event | None = None,
     ) -> None:
         self.logged_in = logged_in
         self.project = project if project is not None else {"name": "假项目", "skus": []}
@@ -126,6 +127,7 @@ class FakeClient:
         self.order_script = list(order_script or [{"errno": 0, "data": {"order_id": "ORDER-1"}}])
         self.pay_script = list(pay_script or [{"errno": 0, "data": {}}])
         self.stock_script = list(stock_script or [(10, self.sku)])
+        self.order_gate = order_gate
         self.ts = FakeTimeSync(offset=offset, rtt=rtt)
         self.show = FakeShow(self)
 
@@ -199,6 +201,9 @@ class FakeClient:
         self._record("create_order", (project_id, screen_id, sku_id, count, price,
                                       buyer_info, deliver_info, token),
                      {"order_type": order_type, "again": again, "extra": extra})
+        if self.order_gate is not None:
+            # 让一次下单「卡在途中」，用例才有机会观察取消与并发行为。
+            self.order_gate.wait(5.0)
         return self._take("create_order", self.order_script)
 
     def pay(self, project_id, order_id, pay_money: int, order_type: int = 1) -> dict:

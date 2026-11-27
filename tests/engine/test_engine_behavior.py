@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import unittest
 
@@ -23,6 +24,15 @@ def wait_done(engine: Engine, task, timeout: float = 10.0):
             return task
         time.sleep(0.01)
     raise AssertionError("任务未在 %.1fs 内结束，当前状态 %s" % (timeout, task.status))
+
+
+def wait_for(predicate, timeout: float = 5.0, what: str = "条件") -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("%s 未在 %.1fs 内满足" % (what, timeout))
 
 
 def base_cfg(**overrides) -> dict:
@@ -111,6 +121,23 @@ class NowModeTest(unittest.TestCase):
 
         self.assertEqual(task.status, "success")
         self.assertEqual(client.count("create_order"), 1, "单订单模式下并发 worker 也只能提交一次")
+
+
+class CancelTest(unittest.TestCase):
+    def test_stop_halts_further_submissions_and_marks_stopped(self):
+        gate = threading.Event()
+        client = FakeClient(order_gate=gate, order_script=[{"errno": -1, "msg": "接口繁忙，请稍后再试"}])
+        engine = Engine(client, RecordingBus())
+
+        task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=5, retry_ms=50))
+        wait_for(lambda: client.count("create_order") >= 1, 5, "第一次 create_order")
+
+        self.assertTrue(engine.stop(task.id), "stop 应能找到正在跑的任务")
+        gate.set()
+        wait_done(engine, task)
+
+        self.assertEqual(task.status, "stopped")
+        self.assertEqual(client.count("create_order"), 1, "按下停止后不得再发出 create_order")
 
 
 if __name__ == "__main__":
