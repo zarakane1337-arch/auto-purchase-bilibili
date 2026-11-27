@@ -2,8 +2,12 @@
 
 核心是三件事：
 1. 用服务器时间校准本机时间，把误差压到毫秒级；
-2. 开抢前把 TLS 连接、实名信息、prepare token 全部预热好；
-3. 到点后多线程并发打 createV2，直到拿到订单号。
+2. 开抢前把 TLS 连接、实名信息、项目与票档全部预热好；
+3. 到点后多线程并发下单，直到拿到订单号。
+
+会员购协议（字段拼装、时间偏移、风控字段、错误码语义）全部住在
+core.bili；引擎只消费 OrderSuccess / OrderFailure，并据此决定
+「继续抢还是立刻停」。
 """
 
 from __future__ import annotations
@@ -17,14 +21,16 @@ from .bili import (
     ENCODE,
     BiliError,
     MAX_BUYERS,
-    build_buyer_info,
-    build_deliver_info,
-    classify_error,
-    order_pay_url,
+    OrderFailure,
+    OrderSuccess,
 )
 from .util import fmt_time, human_delta, now_ms
 
 MODES = ("timed", "now", "monitor")
+
+# 失败类别里「立刻停」的那几类；其余（risk / soldout / need_manual / retry）
+# 都还有机会，按类别退避后继续抢。
+FATAL_CATEGORIES = ("auth", "buyer", "limit", "closed")
 
 STATUS_TEXT = {
     "pending": "排队中",
@@ -102,18 +108,6 @@ class Task:
             "buyer_names": [b.get("name") or "" for b in (self.cfg.get("buyers") or [])],
             "buyer_name": ((self.cfg.get("buyers") or [{}])[0].get("name") or ""),
         }
-
-
-def order_id_of(res):
-    """从 createV2 的返回里取订单号；只有 errno/code 为 0 且真带订单号才算成单。"""
-    if not isinstance(res, dict):
-        return None
-    if res.get("errno", res.get("code")) not in (0, "0"):
-        return None
-    data = res.get("data") or {}
-    if not isinstance(data, dict):
-        return None
-    return data.get("order_id") or data.get("orderId") or data.get("order_no") or data.get("orderid")
 
 
 class Engine:
@@ -272,23 +266,12 @@ class Engine:
                 "；".join("%s %s" % (b.get("name") or "-", (b.get("personal_id") or "")[-4:]) for b in buyers),
             ))
 
-            ctx = {
-                "buyer_info": build_buyer_info(buyers),
-                "deliver_info": build_deliver_info(cfg, buyers[0]),
-                "price": price,
-                "sku": sku,
-                "project": norm,
-            }
-            di = ctx["deliver_info"]
-            name = str(di.get("name") or "").strip()
-            tel = str(di.get("tel") or "").strip()
-            # 联系人没填时回落到第一位观演人（nomask 列表里带真实姓名/手机号）。
-            if not name:
-                name = str(buyers[0].get("name") or "").strip()
-                di["name"] = name
-            if not tel:
-                tel = str(buyers[0].get("tel") or "").strip()
-                di["tel"] = tel
+            ctx = {"buyers": buyers, "price": price}
+
+            # 联系人回落与校验：邮寄模式优先用收货人，空则回落第一位观演人。
+            # 联系人字段属于协议约束，T5 会把这段收敛进 bili.resolve_contact。
+            name = str(cfg.get("addr_name") or "").strip() or str(buyers[0].get("name") or "").strip()
+            tel = str(cfg.get("addr_tel") or "").strip() or str(buyers[0].get("tel") or "").strip()
             if not name:
                 raise RuntimeError("下单需要联系人信息：请填写联系人姓名（电子票也要）")
             if "*" in tel:
@@ -438,10 +421,9 @@ class Engine:
         pid = cfg["project_id"]
         sid = cfg["screen_id"]
         sku_id = cfg["sku_id"]
-        buyer_info = ctx["buyer_info"]
-        count = len(buyer_info)  # 每人 1 张；整单原子
+        buyers = ctx["buyers"]
+        count = len(buyers)  # 每人 1 张；整单原子
         price = ctx["price"]
-        deliver_info = ctx["deliver_info"]
         extra = cfg.get("extra_fields") or {}
         retry_s = max(0, int(cfg.get("retry_ms", 300))) / 1000.0
         # 单轮开抢的窗口，与整场任务的 max_seconds 分开：
@@ -452,161 +434,79 @@ class Engine:
         single = bool(cfg.get("single_order", True))
         winner = threading.Event()
         fatal = threading.Event()
-        counters = {"ok": 0, "fail": 0}
+        counters = {"fail": 0}
 
-        def backoff(code, msg):
-            """风控/限流码按指数退避（1s→2s→4s→8s→10s 封顶），普通失败按 retry_s。
+        def backoff(category: str) -> float:
+            """风控类别按指数退避（1s→2s→4s→8s→10s 封顶），其余按 retry_s。
 
-            -412、900001 拥堵、80110374 service error 都是站点侧限流，
-            按 retry_s 连撞只会把冷却时间越撞越长。
+            类别来自客户端：引擎不再认识 -412 / 900001 这类字面量。
             """
-            s = (str(code) + " " + str(msg)).lower()
-            risky = ("412" in s or "拥堵" in s or "900001" in s or "352" in s
-                     or "80110374" in s or "service error" in s)
-            if not risky:
+            if category != "risk":
                 return retry_s
             counters["risk"] = counters.get("risk", 0) + 1
             return min(10.0, 1.0 * (2 ** min(counters["risk"] - 1, 4)))
         lock = threading.Lock()
         order_lock = threading.Lock()
 
-        # 开抢前把实际会提交的字段打出来，接口再报"缺联系人"就能直接对照。
-        log("下单参数：count=%d deliver_info=%s buyer_info=%s" % (
+        # 开抢前把实际会提交的人数与观演人打出来，接口再报「缺联系人」就能直接对照。
+        log("下单参数：count=%d 观演人=%s" % (
             count,
-            str(deliver_info),
-            "；".join("%s(id=%s)" % (b.get("name"), b.get("id")) for b in buyer_info),
+            "；".join("%s(id=%s)" % (b.get("name"), b.get("id")) for b in buyers),
         ), "info")
 
         def worker_body(idx: int) -> None:
             while not task.stop_flag.is_set() and not winner.is_set() and not fatal.is_set():
                 if self.clock.now() > deadline:
                     return
-                try:
-                    prep = cli.prepare(pid, sid, sku_id, count, extra=extra)
-                    token = str(prep.get("token") or prep.get("prepare_token") or "")
-                    with lock:
-                        counters["dbg"] = counters.get("dbg", 0) + 1
-                        dbg = counters["dbg"]
-                    if dbg <= 3:
-                        log("prepare 返回：token=%r keys=%s" % (token[:12], list(prep)[:8]), "info")
-                except BiliError as exc:
-                    kind = classify_error(exc.code, exc.msg)
-                    with lock:
-                        task.attempts += 1
-                    if kind in ("auth", "buyer", "limit", "closed"):
-                        task.last_error = exc.msg
-                        log("prepare 终止：%s" % exc.msg, "error")
-                        fatal.set()
-                        return
-                    with lock:
-                        counters["fail"] += 1
-                        nf = counters["fail"]
-                    task.last_error = exc.msg
-                    if nf <= 3 or nf % 20 == 0:
-                        log("第 %d 次 prepare 失败：%s（%s）" % (nf, exc.msg, exc.code), "warn")
-                    self.clock.sleep(backoff(exc.code, exc.msg))
-                    continue
-                except Exception as exc:
-                    with lock:
-                        task.attempts += 1
-                        counters["fail"] += 1
-                        nf = counters["fail"]
-                    task.last_error = "prepare 异常：%s" % exc
-                    if nf <= 3:
-                        log("第 %d 次 prepare 异常：%s" % (nf, exc), "warn")
-                    self.clock.sleep(retry_s)
-                    continue
-
-                # createV2 是唯一会真的产生订单的一步。并发请求里只要有一单成功，
+                # 下单是唯一会真的产生订单的一步。并发请求里只要有一单成功，
                 # 其余在途请求必须立刻放弃，否则限购>1 时会下出两张票、扣两次款。
                 if single:
                     order_lock.acquire()
-                cerr = None
-                res = None
                 try:
                     blocked = winner.is_set() or fatal.is_set()
+                    res = None
                     if not blocked:
                         try:
-                            res = cli.create_order(
-                                pid, sid, sku_id, count, price, buyer_info, deliver_info, token,
-                                extra=extra,
+                            res = cli.submit_order(
+                                pid, sid, sku_id, count, price, buyers, cfg, extra=extra,
                             )
                         except BiliError as exc:
-                            cerr = exc
-                        # 成单判定与 winner 置位必须留在锁内：release 之后、winner.set 之前
-                        # 存在一个窗口，第二个 worker 会看到 winner 未置位而再下一单，
-                        # 限购>1 时就会下出两张票、扣两次款。
-                        won_oid = order_id_of(res)
-                        if won_oid:
-                            task.order_id = won_oid
-                            task.pay_url = order_pay_url(won_oid)
-                            winner.set()
+                            # 正常路径下 submit_order 只回类型化结果，这里只是兜底。
+                            res = OrderFailure(exc.category, exc.code, exc.msg)
+                    # 成单判定与 winner 置位必须留在锁内：release 之后、winner.set 之前
+                    # 存在一个窗口，第二个 worker 会看到 winner 未置位而再下一单，
+                    # 限购>1 时就会下出两张票、扣两次款。
+                    if isinstance(res, OrderSuccess) and res.order_id:
+                        task.order_id = res.order_id
+                        task.pay_url = res.pay_url
+                        winner.set()
                 finally:
                     if single:
                         order_lock.release()
 
                 if blocked:
                     return
-                if cerr is not None:
-                    with lock:
-                        task.attempts += 1
-                        counters["fail"] += 1
-                        nf = counters["fail"]
-                    task.last_error = cerr.msg
-                    if classify_error(cerr.code, cerr.msg) in ("auth", "buyer", "limit", "closed"):
-                        log("下单终止：%s" % cerr.msg, "error")
-                        fatal.set()
-                        return
-                    if nf <= 3 or nf % 20 == 0:
-                        log("第 %d 次请求异常：%s（%s）" % (nf, cerr.msg, cerr.code), "warn")
-                    self.clock.sleep(backoff(cerr.code, cerr.msg))
-                    continue
-
                 with lock:
                     task.attempts += 1
                     n = task.attempts
-                code = res.get("errno", res.get("code"))
-                msg = str(res.get("msg") or res.get("message") or "")
 
-                if code in (0, "0"):
-                    data = res.get("data") or {}
-                    oid = order_id_of(res)
-                    if not oid:
-                        # errno=0 但拿不到订单号：多半是风控静默拦截，不能当成功。
-                        task.last_error = "返回成功但无订单号（疑似风控拦截）"
-                        with lock:
-                            counters["fail"] += 1
-                            nf = counters["fail"]
-                        if nf <= 3 or nf % 20 == 0:
-                            log("第 %d 次异常返回：%s" % (nf, str(res)[:200]), "warn")
-                        self.clock.sleep(retry_s)
-                        continue
-                    task.order_id = oid
-                    task.pay_url = order_pay_url(oid)
-                    winner.set()
-                    log("下单成功！订单号 %s（第 %d 次尝试）" % (oid, n), "success")
-                    try:
-                        pay_res = cli.pay(pid, oid, data.get("pay_money") or price * count)
-                        pd = pay_res.get("data") or {}
-                        if isinstance(pd, dict):
-                            url = pd.get("pay_url") or pd.get("code_url") or pd.get("url")
-                            if url:
-                                task.pay_url = url
-                    except Exception:
-                        pass
-                    return
+                if isinstance(res, OrderSuccess):
+                    if res.order_id:
+                        log("下单成功！订单号 %s（第 %d 次尝试）" % (task.order_id, n), "success")
+                        return
+                    res = OrderFailure("risk", 0, "返回成功但无订单号（疑似风控拦截）")
 
-                task.last_error = msg or ("错误码 %s" % code)
-                kind = classify_error(code, msg)
-                with lock:
-                    counters["fail"] += 1
-                if kind in ("auth", "buyer", "limit", "closed"):
-                    log("下单终止：%s（%s）" % (task.last_error, code), "error")
+                task.last_error = res.msg or ("失败类别 %s" % res.category)
+                if res.category in FATAL_CATEGORIES:
+                    log("下单终止：%s（%s）" % (task.last_error, res.category), "error")
                     fatal.set()
                     return
-                if counters["fail"] <= 3 or counters["fail"] % 20 == 0:
-                    log("第 %d 次未成功：%s（返回 %s）" % (counters["fail"], task.last_error, str(res)[:300]), "warn")
-                self.clock.sleep(retry_s)
+                with lock:
+                    counters["fail"] += 1
+                    nf = counters["fail"]
+                if nf <= 3 or nf % 20 == 0:
+                    log("第 %d 次未成功：%s（%s）" % (nf, task.last_error, res.category), "warn")
+                self.clock.sleep(backoff(res.category))
 
         def worker(idx: int) -> None:
             # worker 里任何未捕获异常都会让线程悄悄死掉、任务像卡住一样空转到超时，

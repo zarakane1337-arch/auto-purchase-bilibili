@@ -1,7 +1,12 @@
-"""Engine 的假客户端：实现与 core.bili.BiliClient 相同的调用面。
+"""Engine 的假客户端：实现引擎实际用到的那部分 core.bili.BiliClient 调用面。
 
-只在测试里用。行为可编程（按调用序号返回成功 / 错误码 / 无订单号），
-并记录每次调用的参数与时刻，供引擎用例断言「发了什么、发了几次、隔多久」。
+只在测试里用。下单入口是 submit_order（真实客户端在这里吞掉 prepare →
+createV2 → pay 的全部协议细节），脚本按调用序号返回 OrderSuccess /
+OrderFailure / BiliError，并记录每次调用的参数与时刻，供引擎用例断言
+「发了什么、发了几次、隔多久」。
+
+线格式（字段形状、字符串化、时间偏移、错误码分类）由协议用例对真实
+客户端断言，假客户端不复制协议。
 
 不联网、不读写 data/、不引入第三方依赖（ADR 0003）。
 """
@@ -11,6 +16,8 @@ from __future__ import annotations
 import copy
 import threading
 import time
+
+from core.bili import OrderSuccess
 
 
 class Call:
@@ -93,9 +100,9 @@ class FakeClient:
     """可编程的假 BiliClient。
 
     脚本参数都是一个 list，按调用序号取；取完了继续用最后一项（这样
-    「连续 -412」这类用例不用写死次数）。列表项可以是：
-      - dict / tuple / 任意返回值；
-      - Exception 实例（调用时抛出，用于模拟 BiliError）；
+    「连续风控」这类用例不用写死次数）。列表项可以是：
+      - OrderSuccess / OrderFailure（submit_order 的返回值）；
+      - Exception 实例（调用时抛出，用于模拟 BiliError 之类的兜底路径）；
       - callable(client)（调用时求值，用于依赖内部状态的响应）。
     """
 
@@ -107,7 +114,7 @@ class FakeClient:
         sku: dict | None = None,
         buyers: list | None = None,
         prepare_script: list | None = None,
-        order_script: list | None = None,
+        submit_script: list | None = None,
         pay_script: list | None = None,
         stock_script: list | None = None,
         offset: float = 0.0,
@@ -124,7 +131,11 @@ class FakeClient:
             "personal_id": "110101199003071234", "id_type": 0,
         }]
         self.prepare_script = list(prepare_script or [{"token": "TOKEN-1"}])
-        self.order_script = list(order_script or [{"errno": 0, "data": {"order_id": "ORDER-1"}}])
+        self.submit_script = list(submit_script or [OrderSuccess(
+            "ORDER-1",
+            "https://show.bilibili.com/platform/orderDetail.html?orderId=ORDER-1",
+            48000,
+        )])
         self.pay_script = list(pay_script or [{"errno": 0, "data": {}}])
         self.stock_script = list(stock_script or [(10, self.sku)])
         self.order_gate = order_gate
@@ -195,16 +206,20 @@ class FakeClient:
                      {"order_type": order_type, "extra": extra})
         return self._take("prepare", self.prepare_script)
 
-    def create_order(self, project_id, screen_id, sku_id, count, price,
-                     buyer_info, deliver_info, token, *, order_type: int = 1,
-                     again: int = 1, extra: dict | None = None) -> dict:
-        self._record("create_order", (project_id, screen_id, sku_id, count, price,
-                                      buyer_info, deliver_info, token),
-                     {"order_type": order_type, "again": again, "extra": extra})
+    def submit_order(self, project_id, screen_id, sku_id, count, price, buyers,
+                     deliver_cfg, token=None, *, extra: dict | None = None):
+        self._record("submit_order", (project_id, screen_id, sku_id, count, price,
+                                      buyers, deliver_cfg, token), {"extra": extra})
         if self.order_gate is not None:
             # 让一次下单「卡在途中」，用例才有机会观察取消与并发行为。
             self.order_gate.wait(5.0)
-        return self._take("create_order", self.order_script)
+        if not token:
+            self.prepare(project_id, screen_id, sku_id, count, extra=extra)
+        item = self._take("submit_order", self.submit_script)
+        if isinstance(item, OrderSuccess):
+            # 真实客户端在 submit_order 内部取支付参数；假客户端同样记一次 pay。
+            self.pay(project_id, item.order_id, item.pay_money)
+        return item
 
     def pay(self, project_id, order_id, pay_money: int, order_type: int = 1) -> dict:
         self._record("pay", (project_id, order_id, pay_money), {"order_type": order_type})

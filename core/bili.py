@@ -38,6 +38,9 @@ class BiliError(Exception):
         self.code = code
         self.msg = msg
         self.raw = raw
+        # 失败类别在抛出点就算好：调用方（引擎）据此决定退避还是终止，
+        # 不必再认识 errno 与风控文案。
+        self.category = classify_error(code, msg)
 
 
 # --------------------------------------------------------------------------
@@ -230,10 +233,22 @@ _FATAL_AUTH = ("未登录", "登录失效", "请先登录", "token", "csrf")
 _FATAL_BUYER = ("实名", "观演人", "证件")
 _FATAL_LIMIT = ("限购", "已达上限", "超过购买")
 _FATAL_CLOSED = ("已结束", "不存在", "已下架", "已取消", "无法购买")
+# 站点侧限流/风控：沿用 code+msg 的字面量特征（-412、900001 拥堵、
+# 80110374 service error 等）。撞这些码时只能退避，按普通重试去连撞
+# 只会把冷却时间越撞越长。
+_RISK_TOKENS = ("412", "拥堵", "900001", "352", "80110374", "service error")
+_SOLDOUT_KW = ("售罄", "已售完", "无票", "库存不足", "sold out")
+_NEED_MANUAL_KW = ("需要人工", "需人工", "人工处理", "风控验证", "滑块", "验证码")
+
+# 失败类别全集：引擎只认这些字符串，不再认识 errno 与中文文案。
+CATEGORIES = ("risk", "soldout", "need_manual", "auth", "buyer", "limit", "closed", "retry")
 
 
 def classify_error(code, msg: str) -> str:
-    """把下单错误分成 retry（继续抢）和 fatal（立刻停）。"""
+    """把下单失败归到 CATEGORIES 之一（全仓库唯一的分类实现）。
+
+    判定顺序即优先级：立刻能停的致命类别 → 风控 → 售罄 / 需人工 → 其余可重试。
+    """
     m = str(msg or "")
     if code in (-101, -400, 100001, 2):
         return "auth"
@@ -249,7 +264,65 @@ def classify_error(code, msg: str) -> str:
     for kw in _FATAL_CLOSED:
         if kw in m:
             return "closed"
+    s = (str(code) + " " + m).lower()
+    for tok in _RISK_TOKENS:
+        if tok in s:
+            return "risk"
+    for kw in _SOLDOUT_KW:
+        if kw in m:
+            return "soldout"
+    for kw in _NEED_MANUAL_KW:
+        if kw in m:
+            return "need_manual"
     return "retry"
+
+
+# --------------------------------------------------------------------------
+# 类型化下单结果
+# --------------------------------------------------------------------------
+
+class OrderSuccess:
+    """一次成功下单：订单标识 + 支付入口 + 应付金额（分）。
+
+    引擎只读这三个字段，不再关心 createV2 / pay 的返回体长什么样。
+    """
+
+    def __init__(self, order_id, pay_url: str = "", pay_money: int = 0):
+        self.order_id = order_id
+        self.pay_url = pay_url
+        self.pay_money = pay_money
+
+    def __eq__(self, other):
+        if not isinstance(other, OrderSuccess):
+            return NotImplemented
+        return (self.order_id, self.pay_url, self.pay_money) == (
+            other.order_id, other.pay_url, other.pay_money)
+
+    def __repr__(self) -> str:
+        return "OrderSuccess(order_id=%r, pay_url=%r, pay_money=%r)" % (
+            self.order_id, self.pay_url, self.pay_money)
+
+
+class OrderFailure:
+    """一次失败下单：类别（见 CATEGORIES）+ 原始错误码与文案（排障用）。
+
+    引擎只按 category 决定「继续抢还是立刻停」，code / msg 仅用于日志。
+    """
+
+    def __init__(self, category: str, code=None, msg: str = ""):
+        self.category = category
+        self.code = code
+        self.msg = str(msg or "")
+
+    def __eq__(self, other):
+        if not isinstance(other, OrderFailure):
+            return NotImplemented
+        return (self.category, self.code, self.msg) == (
+            other.category, other.code, other.msg)
+
+    def __repr__(self) -> str:
+        return "OrderFailure(category=%r, code=%r, msg=%r)" % (
+            self.category, self.code, self.msg)
 
 
 # --------------------------------------------------------------------------
@@ -581,6 +654,60 @@ class BiliClient:
         except Exception as exc:
             raise BiliError(-1, "支付参数获取失败：%s" % exc) from exc
         return resp.json() or {}
+
+    # ---------- 面向引擎的下单入口 ----------
+    def submit_order(self, project_id: int, screen_id: int, sku_id: int, count: int,
+                     price: int, buyers, deliver_cfg: dict | None, token: str | None = None,
+                     extra: dict | None = None):
+        """组合 prepare → createV2 → pay，把协议细节全部留在这一层。
+
+        buyers 是任务观演人（resolve_buyers 的结果），deliver_cfg 是任务的
+        收货/联系人配置；token 为空时内部先 prepare 取 token。
+        返回 OrderSuccess / OrderFailure，不向调用方抛协议异常。
+        """
+        count = _int(count, 1)
+        buyer_info = build_buyer_info(buyers)
+        deliver_info = build_deliver_info(
+            deliver_cfg or {}, buyer_info[0] if buyer_info else {})
+        try:
+            if not token:
+                prep = self.prepare(project_id, screen_id, sku_id, count, extra=extra)
+                token = str(prep.get("token") or prep.get("prepare_token") or "")
+            res = self.create_order(
+                project_id, screen_id, sku_id, count, price,
+                buyer_info, deliver_info, token, extra=extra,
+            )
+        except BiliError as exc:
+            return OrderFailure(exc.category, exc.code, exc.msg)
+        except Exception as exc:  # noqa: BLE001 - 网络层任何异常都只是「这次没成」
+            return OrderFailure("retry", -1, "下单请求异常：%s" % exc)
+
+        if not isinstance(res, dict):
+            return OrderFailure("retry", -1, "下单返回非 JSON")
+        code = res.get("errno", res.get("code"))
+        msg = str(res.get("msg") or res.get("message") or "")
+        if code not in (0, "0"):
+            return OrderFailure(classify_error(code, msg), code, msg)
+
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        order_id = (data.get("order_id") or data.get("orderId")
+                    or data.get("order_no") or data.get("orderid"))
+        if not order_id:
+            # errno=0 但拿不到订单号：多半是风控静默拦截，不能当成功。
+            return OrderFailure("risk", code, "返回成功但无订单号（疑似风控拦截）")
+
+        pay_money = _int(data.get("pay_money") or _int(price) * count)
+        pay_url = order_pay_url(order_id)
+        try:
+            pd = (self.pay(project_id, order_id, pay_money) or {}).get("data") or {}
+            if isinstance(pd, dict):
+                url = pd.get("pay_url") or pd.get("code_url") or pd.get("url")
+                if url:
+                    pay_url = url
+        except Exception:
+            # 支付参数拿不到不影响「已经成单」这个事实，退回订单详情页链接。
+            pass
+        return OrderSuccess(order_id, pay_url, pay_money)
 
 
 def build_deliver_info(cfg: dict, buyer: dict) -> dict:
