@@ -257,10 +257,19 @@ def classify_error(code, msg: str) -> str:
 # --------------------------------------------------------------------------
 
 class BiliClient:
-    def __init__(self, store, bus):
+    def __init__(
+        self,
+        store,
+        bus,
+        *,
+        scheme: str = "https",
+        show_host: str = SHOW_HOST,
+        show_port: int | None = None,
+    ):
+        """scheme / show_host / show_port 只用于把请求指向本地桩，默认值与线上一致。"""
         self.store = store
         self.bus = bus
-        self.show = HostClient(SHOW_HOST, pool_size=24)
+        self.show = HostClient(show_host, port=show_port, pool_size=24, scheme=scheme)
         self.passport = HostClient(PASSPORT_HOST, pool_size=4)
         self.api = HostClient(API_HOST, pool_size=4)
         self.ts = TimeSync(self.show)
