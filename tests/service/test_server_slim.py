@@ -242,8 +242,12 @@ class DeadBusParameterTest(unittest.TestCase):
         self.assertIs(SERVER.CLIENT.store, SERVER.STORE)
 
     def test_no_call_site_passes_more_than_one_positional_argument(self):
+        # build/ 里是打包产物快照(build/stage/app 存着一份旧的 server.py),
+        # data/ 是运行期数据, __pycache__ 是字节码: 三者都不是源码, 必须排除。
+        skip_dirs = {"build", "data", "__pycache__", "venv", "node_modules"}
         for path in sorted(ROOT.rglob("*.py")):
-            if any(part.startswith(".") for part in path.relative_to(ROOT).parts):
+            rel = path.relative_to(ROOT)
+            if any(part.startswith(".") or part in skip_dirs for part in rel.parts):
                 continue
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
