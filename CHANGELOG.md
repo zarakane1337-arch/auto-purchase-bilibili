@@ -24,7 +24,7 @@
 
 ### 变更
 
-- **引擎可测试性重构（纯内部改动，对外行为不变）**：引擎的「现在」与「身份」改为可注入（时钟、任务 ID；生产默认仍是系统时钟与 `uuid4` 前 12 位，秒边界等待仍是粗睡→细睡→自旋）；会员购协议知识（字段拼装、时间偏移、风控字段、错误码语义）全部回迁 `core/bili.py`，下单改为类型化结果 `OrderSuccess` / `OrderFailure`（带 `category`：风控 / 售罄 / 需人工 / 其他），引擎只按类别决定继续还是立刻停；任务观演人归一化、联系人回落、风控类别判定各自收敛为单一实现（`bili.normalize_task_buyers`、`bili.resolve_contact`、`bili.classify_error`），服务层与引擎里的重复拷贝删除；`BiliClient` 构造里从未使用的 `bus` 参数连同全部调用点删除；新增 `tests/` 测试网（引擎行为 / 协议线格式 / 服务层契约，107 个用例，`python -m unittest discover -s tests -t .`，零第三方依赖、不联网、不写 `data/`）
+- **引擎可测试性重构（接口与界面不变；日志与个别提示语微调，并含一处并发竞态修复）**：引擎的「现在」与「身份」改为可注入（时钟、任务 ID；生产默认仍是系统时钟与 `uuid4` 前 12 位，秒边界等待仍是粗睡→细睡→自旋）；会员购协议知识（字段拼装、时间偏移、风控字段、错误码语义）全部回迁 `core/bili.py`，下单改为类型化结果 `OrderSuccess` / `OrderFailure`（带 `category`：风控 / 售罄 / 需人工 / 其他），引擎只按类别决定继续还是立刻停；任务观演人归一化、联系人回落、风控类别判定各自收敛为单一实现（`bili.normalize_task_buyers`、`bili.resolve_contact`、`bili.classify_error`），服务层与引擎里的重复拷贝删除；`BiliClient` 构造里从未使用的 `bus` 参数连同全部调用点删除；顺带修复单订单模式的竞态——成单判定与「胜者」置位原先跨在下单锁外，限购>1 时第二个 worker 可能再下一单（多扣一次款），现移入锁内并有确定性回归用例；新增 `tests/` 测试网（引擎行为 / 时序 / 协议线格式 / 服务层契约 / 事件总线，114 个用例，`python -m unittest discover -s tests -t .`，零第三方依赖、不联网、不写 `data/`）
 - `run.bat` 改为三级探测：`..\runtime\python.exe`（安装布局）→ `runtime\python.exe`（运行时同级布局）→ 系统 `python` / `py -3`（开发模式），并校验 Python >= 3.10，退出时停留以便看报错
 - `.gitattributes` 固定 `.bat` / `.cmd` / `.ps1` / `.iss` / `.isl` 为 CRLF（LF 的批处理会被 cmd 判为「命令语法不正确」）
 - `/api/task` 接受 `buyers` 数组（旧的单数 `buyer` 仍兼容，两者并存以 `buyers` 为准）

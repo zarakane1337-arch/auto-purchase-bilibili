@@ -20,7 +20,6 @@ from .bili import (
     BiliError,
     OrderFailure,
     OrderSuccess,
-    default_encode,
     is_backoff,
     is_fatal,
     normalize_task_buyers,
@@ -266,7 +265,7 @@ class Engine:
                 raise RuntimeError(str(exc)) from None
             log("联系人：%s %s（请求编码 %s）" % (
                 contact["name"], contact["tel"],
-                getattr(cli, "encode", None) or default_encode(),
+                cli.encode,
             ))
 
             mode = cfg["mode"]
@@ -414,7 +413,7 @@ class Engine:
         count = len(buyers)  # 每人 1 张；整单原子
         price = ctx["price"]
         extra = cfg.get("extra_fields") or {}
-        retry_s = max(0, int(cfg.get("retry_ms", 300))) / 1000.0
+        retry_s = max(0, int(cfg.get("retry_ms", 800))) / 1000.0
         # 单轮开抢的窗口，与整场任务的 max_seconds 分开：
         # 蹲票模式一轮抢不到要能回到轮询，不能被单轮吃满整个蹲票窗口。
         fire_seconds = max(1, int(cfg.get("fire_seconds", 60)))

@@ -335,6 +335,9 @@ class OrderFailure:
     """
 
     def __init__(self, category: str, code=None, msg: str = ""):
+        if category not in CATEGORIES:
+            # 类别拼错会让引擎把它当成可重试类一路重试到超时, 这里当场炸掉。
+            raise ValueError("未知失败类别：%r（可用：%s）" % (category, ", ".join(CATEGORIES)))
         self.category = category
         self.code = code
         self.msg = str(msg or "")
@@ -825,6 +828,9 @@ def normalize_task_buyers(buyers, legacy_buyer=None, max_n: int = MAX_BUYERS) ->
 
     id 为 0 / "" / None 视为「没有 id」（resolve_buyers 给未匹配上的观演人就是
     id=0），不能拿它去重，否则多个未匹配的观演人会被折叠成一个。
+
+    返回值里的元素就是入参里的那些 dict 本身（不拷贝）：调用方拿到的是一份新的
+    list，元素仍是原对象，改元素也就是改配置里的那一份。
     """
     if isinstance(buyers, dict):
         buyers = [buyers]

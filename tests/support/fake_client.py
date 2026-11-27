@@ -6,7 +6,8 @@ OrderFailure / BiliError，并记录每次调用的参数与时刻，供引擎�
 「发了什么、发了几次、隔多久」。
 
 线格式（字段形状、字符串化、时间偏移、错误码分类）由协议用例对真实
-客户端断言，假客户端不复制协议。
+客户端断言，假客户端不复制协议——只复制引擎会观察到的那几条决策，例如
+「prepare 没给 token 就不该下单」。
 
 不联网、不读写 data/、不引入第三方依赖（ADR 0003）。
 """
@@ -40,11 +41,20 @@ class RecordingBus:
 
     def __init__(self) -> None:
         self.events: list = []
-        self._lock = threading.Lock()
+        # 条件变量而非 sleep 轮询：终态(task 事件 status in TERMINAL)一发就唤醒等待者
+        self.condition = threading.Condition()
+        self._lock = self.condition
+        self.terminal = threading.Event()
+        self.terminal_status: dict = {}  # task_id -> 终态状态（事件里的，不是 task 对象上的）
 
     def publish(self, event: dict) -> None:
-        with self._lock:
-            self.events.append(dict(event))
+        ev = dict(event)
+        with self.condition:
+            self.events.append(ev)
+            if ev.get("type") == "task" and ev.get("status") in ("success", "failed", "stopped"):
+                self.terminal_status[ev.get("task")] = ev.get("status")
+                self.terminal.set()
+                self.condition.notify_all()
 
     def of_type(self, kind: str) -> list:
         with self._lock:
@@ -130,6 +140,7 @@ class FakeClient:
             "id": 11, "name": "张三", "tel": "13800138000",
             "personal_id": "110101199003071234", "id_type": 0,
         }]
+        self.encode = "json"  # 引擎只把它写进日志；真实客户端由构造期解析
         self.prepare_script = list(prepare_script or [{"token": "TOKEN-1"}])
         self.submit_script = list(submit_script or [OrderSuccess(
             "ORDER-1",

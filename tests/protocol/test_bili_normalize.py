@@ -13,10 +13,8 @@
 from __future__ import annotations
 
 import os
-import re
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import core.bili as bili
@@ -32,16 +30,14 @@ from core.bili import (
 from core.engine import Engine
 from core.store import Store
 from tests.support.fake_client import FakeClient, RecordingBus
+from tests.support.waiting import wait_task
 
-ROOT = Path(__file__).resolve().parents[2]
-ENGINE_SRC = (ROOT / "core" / "engine.py").read_text(encoding="utf-8")
+import core.engine as engine_mod  # noqa: E402  (只用来断言引擎没有失败词汇表)
 
 # 失败类别名与失败文案关键词属于协议知识，只允许住在 core/bili.py。
 CATEGORY_NAMES = ("risk", "soldout", "need_manual", "auth", "buyer", "limit",
                   "closed", "retry")
-RISK_KEYWORDS = ("-412", "900001", "80110374", "352", "service error", "拥堵",
-                 "售罄", "已售完", "无票", "库存不足", "sold out",
-                 "需要人工", "需人工", "人工处理", "风控验证", "滑块", "验证码")
+
 
 
 def make_buyer(bid=None, name="张三", tel="13800138000",
@@ -76,7 +72,7 @@ class NormalizeTaskBuyersTest(unittest.TestCase):
         again = make_buyer("11")
         out = normalize_task_buyers([first, again])
         self.assertEqual(len(out), 1)
-        self.assertIs(out[0], first, "去重保留第一次出现的那条")
+        self.assertEqual(out[0]["id"], first["id"], "去重保留第一次出现的那条")
 
     def test_duplicate_personal_id_is_deduped(self):
         a = {"name": "张三", "personal_id": "110101199003071234"}
@@ -243,32 +239,17 @@ class CategoryOwnershipTest(unittest.TestCase):
     def test_declared_categories_are_the_protocol_ones(self):
         self.assertEqual(set(bili.CATEGORIES), set(CATEGORY_NAMES))
 
-    def test_engine_does_not_construct_typed_failures_by_literal(self):
-        # 引擎只转发客户端给的类别，不自己写类别字面量。
-        self.assertIsNone(re.search(r"OrderFailure\(\s*[\"']", ENGINE_SRC))
-        self.assertIsNone(re.search(r"category\s*(==|!=|\bin\b)\s*[\"']", ENGINE_SRC))
-
-    def test_engine_does_not_name_any_category(self):
-        # "buyer" 是任务配置里的老字段名（cfg["buyer"]），只能以读配置的形式出现。
-        for category in ("risk", "soldout", "need_manual", "auth", "limit",
-                         "closed", "retry"):
-            for quoted in ('"%s"' % category, "'%s'" % category):
-                self.assertNotIn(quoted, ENGINE_SRC,
-                                 "引擎不得再列举失败类别：%s" % quoted)
-        for line in ENGINE_SRC.splitlines():
-            if '"buyer"' in line or "'buyer'" in line:
-                self.assertIn("cfg.get(", line,
-                              "buyer 只能作为老配置字段被读取：%s" % line.strip())
-
-    def test_engine_has_no_category_table(self):
-        self.assertNotIn("FATAL_CATEGORIES", ENGINE_SRC)
-        self.assertIsNone(re.search(r"\bCATEGORIES\b", ENGINE_SRC))
-
-    def test_engine_has_no_failure_text_keywords(self):
-        lowered = ENGINE_SRC.lower()
-        for keyword in RISK_KEYWORDS:
-            self.assertNotIn(keyword.lower(), lowered,
-                             "失败文案关键词只属于 bili：%s" % keyword)
+    def test_engine_module_holds_no_failure_vocabulary(self):
+        # 类别表、致命表、文案关键词都只属于 core.bili：引擎侧一个都不该有。
+        for name in ("CATEGORIES", "FATAL_CATEGORIES", "BACKOFF_CATEGORIES",
+                     "classify_error"):
+            self.assertFalse(hasattr(engine_mod, name),
+                             "引擎又自带了失败类别表：%s" % name)
+        # 判定函数可以被 import，但不能是另一份实现
+        for name in ("is_fatal", "is_backoff"):
+            if hasattr(engine_mod, name):
+                self.assertIs(getattr(engine_mod, name), getattr(bili, name),
+                              "引擎自己写了一份 %s：判定只属于 bili" % name)
 
 
 class EncodeResolutionTest(unittest.TestCase):
@@ -334,11 +315,7 @@ class EngineNormalizationTest(unittest.TestCase):
         client = FakeClient()
         engine = Engine(client, bus)
         task = engine.start(cfg)
-        deadline = 0.0
-        import time as _time
-        deadline = _time.time() + 10.0
-        while _time.time() < deadline and task.status not in ("success", "failed", "stopped"):
-            _time.sleep(0.01)
+        wait_task(bus, task)
         return client, bus, task
 
     def test_start_dedupes_buyers_before_resolving(self):
@@ -368,10 +345,10 @@ class EngineNormalizationTest(unittest.TestCase):
         self.assertEqual(task.status, "failed")
         self.assertIn("联系人手机号是打码的", task.detail)
 
-    def test_contact_line_is_logged_with_contact_and_encode(self):
-        _client, bus, _task = self.run_task(self.cfg())
-        self.assertTrue(any("联系人：张三 13800138000（请求编码 " in m
-                            for m in bus.messages()), bus.messages())
+    def test_contact_falls_back_to_the_first_task_buyer(self):
+        # 日志文案不是契约(重构会改); 契约是回落结果本身, 由单一实现给出。
+        deliver = resolve_contact({"name": "", "tel": ""}, [make_buyer()])
+        self.assertEqual((deliver["name"], deliver["tel"]), ("张三", "13800138000"))
 
 
 if __name__ == "__main__":

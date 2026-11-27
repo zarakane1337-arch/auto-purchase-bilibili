@@ -14,18 +14,7 @@ from core.bili import OrderFailure
 from core.engine import Engine
 from tests.support.fake_client import FakeClient, FakeTimeSync, RecordingBus
 from tests.support.fake_clock import FakeClock
-
-TERMINAL = ("success", "failed", "stopped")
-
-
-def wait_done(task, timeout: float = 10.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if task.status in TERMINAL:
-            return task
-        time.sleep(0.005)
-    raise AssertionError("任务未在 %.1fs 内结束，当前状态 %s" % (timeout, task.status))
-
+from tests.support.waiting import wait_task
 
 def base_cfg(**overrides) -> dict:
     cfg = {
@@ -60,12 +49,13 @@ class RecordingTimeSync(FakeTimeSync):
 class TimedWaitRhythmTest(unittest.TestCase):
     def test_far_out_wait_is_coarse_and_near_fire_wait_is_fine(self):
         clock = FakeClock()
+        bus = RecordingBus()
         client = FakeClient()
-        engine = Engine(client, RecordingBus(), clock=clock)
+        engine = Engine(client, bus, clock=clock)
         target_ms = int((clock.now() + 30) * 1000)
 
         task = engine.start(base_cfg(mode="timed", target_ms=target_ms))
-        wait_done(task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "success")
         sleeps = clock.recorded()
@@ -90,14 +80,15 @@ class TimedWaitRhythmTest(unittest.TestCase):
 class ResyncTest(unittest.TestCase):
     def test_waiting_more_than_45s_re_syncs_with_three_rounds(self):
         clock = FakeClock()
+        bus = RecordingBus()
         client = FakeClient()
         client.ts = RecordingTimeSync()
-        engine = Engine(client, RecordingBus(), clock=clock)
+        engine = Engine(client, bus, clock=clock)
         target_ms = int((clock.now() + 60) * 1000)
 
         started = time.time()
         task = engine.start(base_cfg(mode="timed", target_ms=target_ms))
-        wait_done(task)
+        wait_task(bus, task)
         elapsed = time.time() - started
 
         self.assertEqual(task.status, "success")
@@ -119,7 +110,7 @@ class FakeClockEndToEndTest(unittest.TestCase):
 
         started = time.time()
         task = engine.start(base_cfg(mode="timed", target_ms=target_ms))
-        wait_done(task)
+        wait_task(bus, task)
         elapsed = time.time() - started
 
         self.assertEqual(task.status, "success")
@@ -143,7 +134,7 @@ class MonitorModeClockTest(unittest.TestCase):
 
         started = time.time()
         task = engine.start(base_cfg(mode="monitor", monitor_ms=800))
-        wait_done(task)
+        wait_task(bus, task)
         elapsed = time.time() - started
 
         self.assertEqual(task.status, "success")
@@ -156,12 +147,13 @@ class MonitorModeClockTest(unittest.TestCase):
 class FireRetryClockTest(unittest.TestCase):
     def test_order_retry_interval_goes_through_injected_clock(self):
         clock = FakeClock()
+        bus = RecordingBus()
         client = FakeClient(submit_script=[OrderFailure("retry", -1, "接口繁忙，请稍后再试")])
-        engine = Engine(client, RecordingBus(), clock=clock)
+        engine = Engine(client, bus, clock=clock)
 
         started = time.time()
         task = engine.start(base_cfg(mode="now", fire_seconds=1, retry_ms=50))
-        wait_done(task)
+        wait_task(bus, task)
         elapsed = time.time() - started
 
         self.assertEqual(task.status, "failed", "一直未成单的任务最终落 failed")
@@ -173,21 +165,23 @@ class FireRetryClockTest(unittest.TestCase):
 class TaskIdTest(unittest.TestCase):
     def test_task_id_comes_from_injected_factory(self):
         clock = FakeClock()
-        engine = Engine(FakeClient(), RecordingBus(), clock=clock, id_factory=lambda: "TASKFIXED001")
+        bus = RecordingBus()
+        engine = Engine(FakeClient(), bus, clock=clock, id_factory=lambda: "TASKFIXED001")
 
         task = engine.start(base_cfg(mode="now"))
-        wait_done(task)
+        wait_task(bus, task)
 
         self.assertEqual(task.id, "TASKFIXED001")
         self.assertEqual([t["id"] for t in engine.snapshot()], ["TASKFIXED001"])
 
     def test_default_ids_stay_uuid4_hex_prefix(self):
-        engine = Engine(FakeClient(), RecordingBus())
+        bus = RecordingBus()
+        engine = Engine(FakeClient(), bus)
         before = int(time.time() * 1000)
         first = engine.start(base_cfg(mode="now"))
-        wait_done(first)
+        wait_task(bus, first)
         second = engine.start(base_cfg(mode="now"))
-        wait_done(second)
+        wait_task(bus, second, )
         after = int(time.time() * 1000)
 
         self.assertRegex(first.id, r"^[0-9a-f]{12}$", "默认任务 ID 仍是 uuid4 前 12 位")

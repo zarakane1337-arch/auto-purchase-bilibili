@@ -13,19 +13,7 @@ import unittest
 from core.bili import OrderFailure
 from core.engine import Engine
 from tests.support.fake_client import FakeClient, RecordingBus
-
-TERMINAL = ("success", "failed", "stopped")
-
-
-def wait_done(engine: Engine, task, timeout: float = 10.0):
-    """等任务进入终态；超时直接失败，失败信息带当前状态。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if task.status in TERMINAL:
-            return task
-        time.sleep(0.01)
-    raise AssertionError("任务未在 %.1fs 内结束，当前状态 %s" % (timeout, task.status))
-
+from tests.support.waiting import wait_task
 
 def wait_for(predicate, timeout: float = 5.0, what: str = "条件") -> None:
     deadline = time.time() + timeout
@@ -62,7 +50,7 @@ class NowModeTest(unittest.TestCase):
         engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now"))
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "success")
         self.assertEqual(task.order_id, "ORDER-1")
@@ -77,7 +65,7 @@ class NowModeTest(unittest.TestCase):
         target_ms = int(time.time() * 1000) + 1500
 
         task = engine.start(base_cfg(mode="timed", target_ms=target_ms))
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "success")
         self.assertEqual(
@@ -94,7 +82,7 @@ class NowModeTest(unittest.TestCase):
         engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="monitor", monitor_ms=200))
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "success")
         self.assertGreaterEqual(client.count("stock_of"), 3, "库存为 0 时应继续轮询")
@@ -106,7 +94,7 @@ class NowModeTest(unittest.TestCase):
         engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now", fire_seconds=1, retry_ms=50))
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "failed", "errno=0 但无订单号不能判成功")
         self.assertIn("无订单号", task.last_error)
@@ -115,10 +103,11 @@ class NowModeTest(unittest.TestCase):
 
     def test_single_order_mode_submits_only_once_under_concurrency(self):
         client = FakeClient()
-        engine = Engine(client, RecordingBus())
+        bus = RecordingBus()
+        engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now", concurrency=2, single_order=True))
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "success")
         self.assertEqual(client.count("submit_order"), 1, "单订单模式下并发 worker 也只能提交一次")
@@ -128,14 +117,15 @@ class CancelTest(unittest.TestCase):
     def test_stop_halts_further_submissions_and_marks_stopped(self):
         gate = threading.Event()
         client = FakeClient(order_gate=gate, submit_script=[OrderFailure("retry", -1, "接口繁忙，请稍后再试")])
-        engine = Engine(client, RecordingBus())
+        bus = RecordingBus()
+        engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=5, retry_ms=50))
         wait_for(lambda: client.count("submit_order") >= 1, 5, "第一次 submit_order")
 
         self.assertTrue(engine.stop(task.id), "stop 应能找到正在跑的任务")
         gate.set()
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         self.assertEqual(task.status, "stopped")
         self.assertEqual(client.count("submit_order"), 1, "按下停止后不得再发出 submit_order")
@@ -144,14 +134,15 @@ class CancelTest(unittest.TestCase):
 class BackoffTest(unittest.TestCase):
     def test_risk_control_backoff_never_shrinks(self):
         client = FakeClient(submit_script=[OrderFailure("risk", -412, "请求过于频繁，请稍后再试")])
-        engine = Engine(client, RecordingBus())
+        bus = RecordingBus()
+        engine = Engine(client, bus)
 
         task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=6, retry_ms=50))
         try:
             wait_for(lambda: client.count("submit_order") >= 3, 6, "三次下单尝试")
         finally:
             engine.stop(task.id)
-        wait_done(engine, task)
+        wait_task(bus, task)
 
         times = [c.at for c in client.calls_to("submit_order")[:3]]
         self.assertEqual(len(times), 3)
@@ -184,7 +175,8 @@ class ConfigValidationTest(unittest.TestCase):
     def test_start_while_another_task_runs_is_rejected(self):
         gate = threading.Event()
         client = FakeClient(order_gate=gate)
-        engine = Engine(client, RecordingBus())
+        bus = RecordingBus()
+        engine = Engine(client, bus)
         task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=5))
         try:
             wait_for(lambda: task.status == "firing", 5, "首个任务进入 firing")
@@ -193,7 +185,7 @@ class ConfigValidationTest(unittest.TestCase):
         finally:
             engine.stop(task.id)
             gate.set()
-            wait_done(engine, task)
+            wait_task(bus, task)
 
 
 if __name__ == "__main__":

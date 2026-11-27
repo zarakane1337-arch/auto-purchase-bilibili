@@ -59,10 +59,13 @@ DEFAULT_PORTS = {"https": 443, "http": 80}
 
 
 class HostClient:
-    """单个 host 的 keep-alive 连接池。
+    """单个 host 的 keep-alive 连接池 + 简洁的 get/post 门面。
 
     scheme / host / port 可注入，默认值与线上完全一致（https + 真实域名 + 443）；
     测试时指向本地桩：HostClient("127.0.0.1", port=12345, scheme="http")。
+
+    scheme 决定是否走 TLS, port 只决定连到哪个端口（不带默认值推导）：
+    同一 host 上 443=TLS、8443=明文这种组合是允许的。
     """
 
     def __init__(

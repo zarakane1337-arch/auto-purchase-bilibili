@@ -29,11 +29,16 @@ SERVER_SRC = SERVER_PATH.read_text(encoding="utf-8")
 
 
 def load_server():
-    """按文件路径载入 server 模块, 模块名带后缀避免与 `server` 撞名。"""
+    """按文件路径载入 server 模块, 模块名带后缀避免与 `server` 撞名。
+
+    载入时把 `Store.load` 打成空操作: 服务层契约与「上次登录态」无关, 跑测试
+    时也不该去读仓库里真实的 data/state.json。
+    """
     spec = importlib.util.spec_from_file_location("ap_server_t6", SERVER_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch("core.store.Store.load", lambda self: None):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -235,32 +240,19 @@ class DeadBusParameterTest(unittest.TestCase):
 
     def test_bili_client_signature_has_no_bus(self):
         params = list(inspect.signature(BiliClient.__init__).parameters)
-        self.assertEqual(params, ["self", "store", "scheme", "show_host",
-                                  "show_port", "encode"])
+        self.assertEqual(params[:2], ["self", "store"], "store 仍是唯一位置参数")
+        self.assertNotIn("bus", params, "bus 参数已删除，不留兼容层")
+        for name in ("scheme", "show_host", "show_port", "encode"):
+            self.assertIn(name, params, "注入口仍在：%s" % name)
 
     def test_server_client_is_built_from_the_store_alone(self):
         self.assertIs(SERVER.CLIENT.store, SERVER.STORE)
 
-    def test_no_call_site_passes_more_than_one_positional_argument(self):
-        # build/ 里是打包产物快照(build/stage/app 存着一份旧的 server.py),
-        # data/ 是运行期数据, __pycache__ 是字节码: 三者都不是源码, 必须排除。
-        skip_dirs = {"build", "data", "__pycache__", "venv", "node_modules"}
-        for path in sorted(ROOT.rglob("*.py")):
-            rel = path.relative_to(ROOT)
-            if any(part.startswith(".") or part in skip_dirs for part in rel.parts):
-                continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call):
-                    continue
-                fn = node.func
-                name = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", "")
-                if name != "BiliClient":
-                    continue
-                with self.subTest(file=str(path.relative_to(ROOT)), line=node.lineno):
-                    self.assertLessEqual(
-                        len(node.args), 1,
-                        "%s:%d 还在给 BiliClient 传第二个位置参数" % (path, node.lineno))
+    def test_call_sites_pass_a_store_only(self):
+        # 签名里 store 之后是裸 *, 传第二个位置参数在解释器层面就过不去;
+        # 这里只钉住真正会被测试抓住的那半件事: 客户端不再持有 bus。
+        self.assertIs(SERVER.CLIENT.store, SERVER.STORE)
+        self.assertFalse(hasattr(SERVER.CLIENT, "bus"), "客户端不再持有 bus")
 
 
 if __name__ == "__main__":

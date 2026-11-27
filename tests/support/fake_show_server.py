@@ -62,6 +62,7 @@ class FakeShowServer:
         self._routes: dict = {}
         self._lock = threading.Lock()
         self.requests: list = []
+        self.connections = 0  # 累计 TCP 连接数: keep-alive 用例靠它判断复用
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._handler_class())
         self._httpd.daemon_threads = True
         host, port = self._httpd.server_address[:2]
@@ -113,6 +114,11 @@ class FakeShowServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                with server._lock:
+                    server.connections += 1
 
             def log_message(self, fmt, *args):  # 静音: 不往 stderr 刷日志
                 pass
