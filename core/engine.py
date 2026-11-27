@@ -38,13 +38,40 @@ STATUS_TEXT = {
 }
 
 
+class SystemClock:
+    """生产时钟：直接转发到 time 模块，行为与注入改造前逐秒等价。"""
+
+    __slots__ = ()
+
+    def now(self) -> float:
+        return time.time()
+
+    def now_ms(self) -> int:
+        return now_ms()
+
+    def sleep(self, sec: float) -> None:
+        time.sleep(sec)
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+
+def new_task_id() -> str:
+    """生产任务 ID：uuid4 的前 12 位十六进制。"""
+    return uuid.uuid4().hex[:12]
+
+
+DEFAULT_CLOCK = SystemClock()
+
+
 class Task:
-    def __init__(self, cfg: dict):
-        self.id = uuid.uuid4().hex[:12]
+    def __init__(self, cfg: dict, clock=None, id_factory=None):
+        clk = clock or DEFAULT_CLOCK
+        self.id = (id_factory or new_task_id)()
         self.cfg = cfg
         self.status = "pending"
         self.detail = ""
-        self.created_at = now_ms()
+        self.created_at = clk.now_ms()
         self.fire_at = int(cfg.get("target_ms") or 0)
         self.attempts = 0
         self.last_error = ""
@@ -90,9 +117,13 @@ def order_id_of(res):
 
 
 class Engine:
-    def __init__(self, client, bus):
+    def __init__(self, client, bus, clock=None, id_factory=None):
         self.client = client
         self.bus = bus
+        # 时钟与任务 ID 是引擎唯一的「现在」与「身份」来源：生产默认是系统时钟
+        # 与 uuid4，测试注入假实现后等待不真实阻塞、ID 可重复。
+        self.clock = clock or DEFAULT_CLOCK
+        self.id_factory = id_factory or new_task_id
         self._tasks: dict[str, Task] = {}
         self._lock = threading.Lock()
 
@@ -159,16 +190,16 @@ class Engine:
         if mode == "timed":
             if not cfg.get("target_ms"):
                 raise ValueError("定时开抢必须选择开抢时间")
-            if int(cfg["target_ms"]) < now_ms() - 60_000:
+            if int(cfg["target_ms"]) < self.clock.now_ms() - 60_000:
                 raise ValueError("开抢时间已经过去了")
         else:
-            cfg["target_ms"] = now_ms()
+            cfg["target_ms"] = self.clock.now_ms()
 
         with self._lock:
             for t in self._tasks.values():
                 if t.status in ("pending", "preparing", "waiting", "firing", "monitoring"):
                     raise RuntimeError("已有任务在运行中，请先停止")
-            task = Task(cfg)
+            task = Task(cfg, self.clock, self.id_factory)
             self._tasks[task.id] = task
 
         task.thread = threading.Thread(target=self._run, args=(task,), daemon=True, name="grab-%s" % task.id)
@@ -284,7 +315,7 @@ class Engine:
     def _finish(self, task: Task, status: str, detail: str, log) -> None:
         if status == "failed" and task.stop_flag.is_set():
             status = "stopped"
-        task.finished_at = now_ms()
+        task.finished_at = self.clock.now_ms()
         self._set_status(task, status, detail)
         log(detail, "error" if status == "failed" else "info")
 
@@ -295,14 +326,14 @@ class Engine:
         target_server = target_ms / 1000.0
         lead = max(0, int(cfg.get("lead_ms", 1500))) / 1000.0
         fire_local = self.client.ts.to_local(target_server)
-        remain = fire_local - time.time()
+        remain = fire_local - self.clock.now()
 
         log("开抢时间 %s（服务器时间），距今 %s" % (fmt_time(target_ms), human_delta(remain)))
         self._set_status(task, "waiting", "等待 %s 开抢" % fmt_time(target_ms))
 
         # 提前预热
         prewarm_at = fire_local - lead
-        if time.time() < prewarm_at:
+        if self.clock.now() < prewarm_at:
             if not self._sleep_until(task, prewarm_at, log):
                 return self._finish(task, "stopped", "已手动停止", log)
         log("预热连接（%d 条）…" % (int(cfg["concurrency"]) * 3))
@@ -335,16 +366,16 @@ class Engine:
         pid = cfg["project_id"]
         sku_id = cfg["sku_id"]
         interval = max(200, int(cfg.get("monitor_ms", 800))) / 1000.0
-        deadline = time.time() + int(cfg.get("max_seconds", 1800))
+        deadline = self.clock.now() + int(cfg.get("max_seconds", 1800))
         self._set_status(task, "monitoring", "蹲票中，检测库存…")
         log("蹲票模式启动，轮询间隔 %.1fs" % interval)
 
-        while not task.stop_flag.is_set() and time.time() < deadline:
+        while not task.stop_flag.is_set() and self.clock.now() < deadline:
             try:
                 stock, sku = cli.stock_of(pid, sku_id)
             except Exception as exc:
                 log("查询库存失败：%s" % exc, "warn")
-                time.sleep(interval)
+                self.clock.sleep(interval)
                 continue
 
             if sku is None:
@@ -353,7 +384,7 @@ class Engine:
 
             if stock is not None and stock <= 0:
                 task.detail = "库存 0，等待回流"
-                time.sleep(interval)
+                self.clock.sleep(interval)
                 continue
 
             log("检测到可购（库存 %s），开始下单" % ("未知" if stock is None else stock))
@@ -365,7 +396,7 @@ class Engine:
                 return
             log("本轮未成功，回到蹲票", "warn")
             self._set_status(task, "monitoring", "继续蹲票")
-            time.sleep(interval)
+            self.clock.sleep(interval)
 
         if task.stop_flag.is_set():
             return self._finish(task, "stopped", "已手动停止", log)
@@ -375,28 +406,29 @@ class Engine:
     def _sleep_until(self, task: Task, target_local: float, log) -> bool:
         """精确睡到 target_local（本机时钟），返回 False 表示被停止。"""
         cli = self.client
-        last_sync = time.time()
+        clock = self.clock
+        last_sync = clock.now()
         while not task.stop_flag.is_set():
-            remain = target_local - time.time()
+            remain = target_local - clock.now()
             if remain <= 0:
                 return True
             if remain > 20:
-                time.sleep(min(remain - 5, 8))
+                clock.sleep(min(remain - 5, 8))
             elif remain > 1.0:
-                time.sleep(remain - 0.6)
+                clock.sleep(remain - 0.6)
             elif remain > 0.12:
-                time.sleep(0.01)
+                clock.sleep(0.01)
             else:
                 # 最后一程自旋，避免 sleep 精度不足
-                while not task.stop_flag.is_set() and time.time() < target_local:
+                while not task.stop_flag.is_set() and clock.now() < target_local:
                     pass
                 return not task.stop_flag.is_set()
-            if time.time() - last_sync > 45:
+            if clock.now() - last_sync > 45:
                 try:
                     cli.ts.sync(rounds=3)
                 except Exception:
                     pass
-                last_sync = time.time()
+                last_sync = clock.now()
         return False
 
     # ---------- 下单 ----------
@@ -415,7 +447,7 @@ class Engine:
         # 单轮开抢的窗口，与整场任务的 max_seconds 分开：
         # 蹲票模式一轮抢不到要能回到轮询，不能被单轮吃满整个蹲票窗口。
         fire_seconds = max(1, int(cfg.get("fire_seconds", 60)))
-        deadline = time.time() + fire_seconds
+        deadline = self.clock.now() + fire_seconds
         concurrency = int(cfg.get("concurrency", 2))
         single = bool(cfg.get("single_order", True))
         winner = threading.Event()
@@ -447,7 +479,7 @@ class Engine:
 
         def worker_body(idx: int) -> None:
             while not task.stop_flag.is_set() and not winner.is_set() and not fatal.is_set():
-                if time.time() > deadline:
+                if self.clock.now() > deadline:
                     return
                 try:
                     prep = cli.prepare(pid, sid, sku_id, count, extra=extra)
@@ -472,7 +504,7 @@ class Engine:
                     task.last_error = exc.msg
                     if nf <= 3 or nf % 20 == 0:
                         log("第 %d 次 prepare 失败：%s（%s）" % (nf, exc.msg, exc.code), "warn")
-                    time.sleep(backoff(exc.code, exc.msg))
+                    self.clock.sleep(backoff(exc.code, exc.msg))
                     continue
                 except Exception as exc:
                     with lock:
@@ -482,7 +514,7 @@ class Engine:
                     task.last_error = "prepare 异常：%s" % exc
                     if nf <= 3:
                         log("第 %d 次 prepare 异常：%s" % (nf, exc), "warn")
-                    time.sleep(retry_s)
+                    self.clock.sleep(retry_s)
                     continue
 
                 # createV2 是唯一会真的产生订单的一步。并发请求里只要有一单成功，
@@ -527,7 +559,7 @@ class Engine:
                         return
                     if nf <= 3 or nf % 20 == 0:
                         log("第 %d 次请求异常：%s（%s）" % (nf, cerr.msg, cerr.code), "warn")
-                    time.sleep(backoff(cerr.code, cerr.msg))
+                    self.clock.sleep(backoff(cerr.code, cerr.msg))
                     continue
 
                 with lock:
@@ -547,7 +579,7 @@ class Engine:
                             nf = counters["fail"]
                         if nf <= 3 or nf % 20 == 0:
                             log("第 %d 次异常返回：%s" % (nf, str(res)[:200]), "warn")
-                        time.sleep(retry_s)
+                        self.clock.sleep(retry_s)
                         continue
                     task.order_id = oid
                     task.pay_url = order_pay_url(oid)
@@ -574,7 +606,7 @@ class Engine:
                     return
                 if counters["fail"] <= 3 or counters["fail"] % 20 == 0:
                     log("第 %d 次未成功：%s（返回 %s）" % (counters["fail"], task.last_error, str(res)[:300]), "warn")
-                time.sleep(retry_s)
+                self.clock.sleep(retry_s)
 
         def worker(idx: int) -> None:
             # worker 里任何未捕获异常都会让线程悄悄死掉、任务像卡住一样空转到超时，
