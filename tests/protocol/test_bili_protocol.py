@@ -43,6 +43,10 @@ class StubbedClientCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.store = Store(os.path.join(self._tmp.name, "data.json"))
         self.store.set("cookies", {"SESSDATA": "sess", "bili_jct": "csrf-token"})
+        # 用例不受环境变量 BILI_ENCODE 影响: 默认分支固定按 json 断言
+        saved_encode = bili_module.ENCODE
+        self.addCleanup(setattr, bili_module, "ENCODE", saved_encode)
+        bili_module.ENCODE = "json"
         self.client = BiliClient(
             self.store,
             None,
