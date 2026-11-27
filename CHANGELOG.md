@@ -24,6 +24,7 @@
 
 ### 变更
 
+- **引擎可测试性重构（纯内部改动，对外行为不变）**：引擎的「现在」与「身份」改为可注入（时钟、任务 ID；生产默认仍是系统时钟与 `uuid4` 前 12 位，秒边界等待仍是粗睡→细睡→自旋）；会员购协议知识（字段拼装、时间偏移、风控字段、错误码语义）全部回迁 `core/bili.py`，下单改为类型化结果 `OrderSuccess` / `OrderFailure`（带 `category`：风控 / 售罄 / 需人工 / 其他），引擎只按类别决定继续还是立刻停；任务观演人归一化、联系人回落、风控类别判定各自收敛为单一实现（`bili.normalize_task_buyers`、`bili.resolve_contact`、`bili.classify_error`），服务层与引擎里的重复拷贝删除；`BiliClient` 构造里从未使用的 `bus` 参数连同全部调用点删除；新增 `tests/` 测试网（引擎行为 / 协议线格式 / 服务层契约，107 个用例，`python -m unittest discover -s tests -t .`，零第三方依赖、不联网、不写 `data/`）
 - `run.bat` 改为三级探测：`..\runtime\python.exe`（安装布局）→ `runtime\python.exe`（运行时同级布局）→ 系统 `python` / `py -3`（开发模式），并校验 Python >= 3.10，退出时停留以便看报错
 - `.gitattributes` 固定 `.bat` / `.cmd` / `.ps1` / `.iss` / `.isl` 为 CRLF（LF 的批处理会被 cmd 判为「命令语法不正确」）
 - `/api/task` 接受 `buyers` 数组（旧的单数 `buyer` 仍兼容，两者并存以 `buyers` 为准）
@@ -32,6 +33,7 @@
 
 ### 修复
 
+- **单订单模式并发重复下单窗口**：成单判定与 winner 置位原先落在 `order_lock` 释放之后，前一个 worker 已拿到订单但还没置位时，后一个 worker 会再下一单（限购 > 1 时会下出两张票、扣两次款）；现在判定与置位都留在锁内，`tests/engine/test_single_order_race.py` 用「读成单结果时故意变慢」把该窗口放大到必现
 - **createV2 `209001` 根因修复**：下单请求必须带 `newRisk=true`、`requestSource=neul-next`、`clickPosition`、`deviceId`，`timestamp` 取当前时间 +5s，并额外提交顶层 `buyer`（观演人 id）与 `tel`（观演人手机号）作为联系人；缺这些字段时服务端一律回 `209001 本项目需要联系人信息`，与 `deliver_info` 无关
 - `buyer_info` / `deliver_info` 恢复为 **JSON 字符串**提交（传对象会触发 `80110374 service error` 绑定错误，这也是之前试改后报 service error 的原因）
 - `buyer/list` 改为 `channel=3&nomask=1`：直接返回完整身份证号与手机号，不再只拿打码值；观演人按 id 选中后自动补全姓名 / 手机号 / 证件号

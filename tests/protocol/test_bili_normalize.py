@@ -284,7 +284,7 @@ class EncodeResolutionTest(unittest.TestCase):
         os.environ.pop("BILI_ENCODE", None)
 
     def make(self, **kwargs) -> BiliClient:
-        return BiliClient(self.store, None, **kwargs)
+        return BiliClient(self.store, **kwargs)
 
     def test_default_is_json(self):
         self.assertEqual(self.make().encode, "json")

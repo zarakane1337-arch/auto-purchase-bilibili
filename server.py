@@ -25,7 +25,13 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from core.bili import BiliClient, BiliError, MAX_BUYERS, extract_project_id  # noqa: E402
+from core.bili import (  # noqa: E402
+    MAX_BUYERS,
+    BiliClient,
+    BiliError,
+    extract_project_id,
+    normalize_task_buyers,
+)
 from core.browser_login import BrowserLogin, find_browser  # noqa: E402
 from core.engine import Engine, STATUS_TEXT  # noqa: E402
 from core.store import Store  # noqa: E402
@@ -38,7 +44,7 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 
 BUS = EventBus()
 STORE = Store(os.path.join(DATA_DIR, "state.json"))
-CLIENT = BiliClient(STORE, BUS)
+CLIENT = BiliClient(STORE)
 ENGINE = Engine(CLIENT, BUS)
 BROWSER = BrowserLogin(CLIENT, BUS, os.path.join(DATA_DIR, "browser-profile"))
 
@@ -281,18 +287,10 @@ def api_roster_save(h, m, q):
 def api_task_start(h, m, q):
     body = h.body_json()
     cfg = body.get("cfg") if isinstance(body.get("cfg"), dict) else body
-    buyers = cfg.get("buyers")
-    if isinstance(buyers, dict):
-        buyers = [buyers]
-    if not buyers:
-        legacy = cfg.get("buyer")
-        buyers = [legacy] if isinstance(legacy, dict) else []
-    buyers = [b for b in buyers if isinstance(b, dict)]
-    if not buyers:
-        raise ValueError("请至少选择一位观演人")
-    if len(buyers) > MAX_BUYERS:
-        raise ValueError("单订单最多 %d 位观演人" % MAX_BUYERS)
-    cfg["buyers"] = buyers
+    # 观演人归一化只有一处实现（core.bili.normalize_task_buyers）：dict 包 list、
+    # 剔非 dict、回落老字段 buyer、去重保序、上限校验都在那边做。服务层只负责把
+    # 归一化结果写回任务配置，缺观演人与超上限的 ValueError 也由它抛出。
+    cfg["buyers"] = normalize_task_buyers(cfg.get("buyers"), cfg.get("buyer"))
     cfg.pop("buyer", None)
     task = ENGINE.start(cfg)
     ENGINE.cleanup()
