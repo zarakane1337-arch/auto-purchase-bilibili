@@ -59,6 +59,59 @@ class NowModeTest(unittest.TestCase):
         self.assertGreaterEqual(task.attempts, 1)
         self.assertEqual(len(client.calls_to("pay")), 1, "成功后必须调一次 pay")
 
+    def test_timed_mode_waits_then_fires_and_prewarms(self):
+        bus = RecordingBus()
+        client = FakeClient()
+        engine = Engine(client, bus)
+        target_ms = int(time.time() * 1000) + 1500
+
+        task = engine.start(base_cfg(mode="timed", target_ms=target_ms))
+        wait_done(engine, task)
+
+        self.assertEqual(task.status, "success")
+        self.assertEqual(
+            bus.statuses(task.id),
+            ["preparing", "waiting", "firing", "success"],
+            "定时模式的状态轨迹必须仍是 准备→等待→开抢→成功",
+        )
+        self.assertGreaterEqual(client.count("show.prewarm"), 1, "开抢前必须预热连接")
+
+    def test_monitor_mode_polls_until_stock_then_fires(self):
+        sku = {"id": 3003, "screen_id": 2002, "desc": "看台 A", "price": 48000, "stock": 0}
+        bus = RecordingBus()
+        client = FakeClient(sku=sku, stock_script=[(0, sku), (0, sku), (5, sku)])
+        engine = Engine(client, bus)
+
+        task = engine.start(base_cfg(mode="monitor", monitor_ms=200))
+        wait_done(engine, task)
+
+        self.assertEqual(task.status, "success")
+        self.assertGreaterEqual(client.count("stock_of"), 3, "库存为 0 时应继续轮询")
+        self.assertEqual(bus.statuses(task.id), ["preparing", "monitoring", "firing", "success"])
+
+    def test_errno_zero_without_order_id_is_not_success(self):
+        bus = RecordingBus()
+        client = FakeClient(order_script=[{"errno": 0, "data": {}}])
+        engine = Engine(client, bus)
+
+        task = engine.start(base_cfg(mode="now", fire_seconds=1, retry_ms=50))
+        wait_done(engine, task)
+
+        self.assertEqual(task.status, "failed", "errno=0 但无订单号不能判成功")
+        self.assertIn("无订单号", task.last_error)
+        self.assertIsNone(task.order_id)
+        self.assertEqual(client.count("pay"), 0, "没有订单号就不该去支付")
+
+    def test_single_order_mode_submits_only_once_under_concurrency(self):
+        client = FakeClient()
+        engine = Engine(client, RecordingBus())
+
+        task = engine.start(base_cfg(mode="now", concurrency=2, single_order=True))
+        wait_done(engine, task)
+
+        self.assertEqual(task.status, "success")
+        self.assertEqual(client.count("create_order"), 1, "单订单模式下并发 worker 也只能提交一次")
+
 
 if __name__ == "__main__":
     unittest.main()
