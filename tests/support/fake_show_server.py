@@ -54,7 +54,7 @@ class FakeShowServer:
 
         with FakeShowServer() as server:
             server.route("/api/ticket/order/createV2", {"errno": 0, "data": {}})
-            client = BiliClient(store, None, scheme="http",
+            client = BiliClient(store, scheme="http",
                                 show_host=server.host, show_port=server.port)
     """
 

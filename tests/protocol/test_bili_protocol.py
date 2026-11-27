@@ -49,7 +49,6 @@ class StubbedClientCase(unittest.TestCase):
         """指向本地桩的真实客户端; 编码等选项走构造参数, 不改写模块全局。"""
         client = BiliClient(
             self.store,
-            None,
             scheme="http",
             show_host=self.server.host,
             show_port=self.server.port,
@@ -257,7 +256,7 @@ class TransportSeamTest(unittest.TestCase):
     def test_default_bili_client_hosts_unchanged(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        client = BiliClient(Store(os.path.join(tmp.name, "d.json")), None)
+        client = BiliClient(Store(os.path.join(tmp.name, "d.json")))
         self.assertEqual((client.show.host, client.show.port, client.show.scheme),
                          ("show.bilibili.com", 443, "https"))
         self.assertEqual((client.passport.host, client.passport.port),

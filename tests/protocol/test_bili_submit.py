@@ -45,7 +45,6 @@ class SubmitOrderCase(unittest.TestCase):
         # 请求编码在构造期给定, 用例不受环境变量 BILI_ENCODE 影响
         self.client = BiliClient(
             self.store,
-            None,
             scheme="http",
             show_host=self.server.host,
             show_port=self.server.port,

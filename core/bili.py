@@ -366,7 +366,6 @@ class BiliClient:
     def __init__(
         self,
         store,
-        bus,
         *,
         scheme: str = "https",
         show_host: str = SHOW_HOST,
@@ -378,7 +377,6 @@ class BiliClient:
         encode 是下单请求体的编码，构造期解析：显式参数 > BILI_ENCODE > 默认 json。
         """
         self.store = store
-        self.bus = bus
         if encode is not None and str(encode).strip():
             self.encode = str(encode).strip().lower()
         else:
