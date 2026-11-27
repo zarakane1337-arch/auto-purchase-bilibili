@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 
+from core.bili import BiliError
 from core.engine import Engine
 from tests.support.fake_client import FakeClient, RecordingBus
 
@@ -138,6 +139,61 @@ class CancelTest(unittest.TestCase):
 
         self.assertEqual(task.status, "stopped")
         self.assertEqual(client.count("create_order"), 1, "按下停止后不得再发出 create_order")
+
+
+class BackoffTest(unittest.TestCase):
+    def test_risk_control_backoff_never_shrinks(self):
+        client = FakeClient(order_script=[BiliError(-412, "请求过于频繁，请稍后再试")])
+        engine = Engine(client, RecordingBus())
+
+        task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=6, retry_ms=50))
+        try:
+            wait_for(lambda: client.count("create_order") >= 3, 6, "三次下单尝试")
+        finally:
+            engine.stop(task.id)
+        wait_done(engine, task)
+
+        times = [c.at for c in client.calls_to("create_order")[:3]]
+        self.assertEqual(len(times), 3)
+        gap1 = times[1] - times[0]
+        gap2 = times[2] - times[1]
+        self.assertGreaterEqual(gap1, 0.95, "命中 -412 后第一次退避不应短于 1s")
+        self.assertGreaterEqual(gap2, gap1 - 0.05, "连续风控时退避间隔不得变短")
+
+
+class ConfigValidationTest(unittest.TestCase):
+    def test_missing_screen_id_is_rejected(self):
+        engine = Engine(FakeClient(), RecordingBus())
+        cfg = base_cfg()
+        cfg.pop("screen_id")
+        with self.assertRaises(ValueError):
+            engine.start(cfg)
+
+    def test_missing_sku_id_is_rejected(self):
+        engine = Engine(FakeClient(), RecordingBus())
+        cfg = base_cfg()
+        cfg.pop("sku_id")
+        with self.assertRaises(ValueError):
+            engine.start(cfg)
+
+    def test_empty_buyers_is_rejected(self):
+        engine = Engine(FakeClient(), RecordingBus())
+        with self.assertRaises(ValueError):
+            engine.start(base_cfg(buyers=[]))
+
+    def test_start_while_another_task_runs_is_rejected(self):
+        gate = threading.Event()
+        client = FakeClient(order_gate=gate)
+        engine = Engine(client, RecordingBus())
+        task = engine.start(base_cfg(mode="now", concurrency=1, fire_seconds=5))
+        try:
+            wait_for(lambda: task.status == "firing", 5, "首个任务进入 firing")
+            with self.assertRaises(RuntimeError):
+                engine.start(base_cfg(mode="now"))
+        finally:
+            engine.stop(task.id)
+            gate.set()
+            wait_done(engine, task)
 
 
 if __name__ == "__main__":
