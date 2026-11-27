@@ -77,6 +77,18 @@ class Task:
         }
 
 
+def order_id_of(res):
+    """从 createV2 的返回里取订单号；只有 errno/code 为 0 且真带订单号才算成单。"""
+    if not isinstance(res, dict):
+        return None
+    if res.get("errno", res.get("code")) not in (0, "0"):
+        return None
+    data = res.get("data") or {}
+    if not isinstance(data, dict):
+        return None
+    return data.get("order_id") or data.get("orderId") or data.get("order_no") or data.get("orderid")
+
+
 class Engine:
     def __init__(self, client, bus):
         self.client = client
@@ -489,6 +501,14 @@ class Engine:
                             )
                         except BiliError as exc:
                             cerr = exc
+                        # 成单判定与 winner 置位必须留在锁内：release 之后、winner.set 之前
+                        # 存在一个窗口，第二个 worker 会看到 winner 未置位而再下一单，
+                        # 限购>1 时就会下出两张票、扣两次款。
+                        won_oid = order_id_of(res)
+                        if won_oid:
+                            task.order_id = won_oid
+                            task.pay_url = order_pay_url(won_oid)
+                            winner.set()
                 finally:
                     if single:
                         order_lock.release()
@@ -518,7 +538,7 @@ class Engine:
 
                 if code in (0, "0"):
                     data = res.get("data") or {}
-                    oid = data.get("order_id") or data.get("orderId") or data.get("order_no") or data.get("orderid")
+                    oid = order_id_of(res)
                     if not oid:
                         # errno=0 但拿不到订单号：多半是风控静默拦截，不能当成功。
                         task.last_error = "返回成功但无订单号（疑似风控拦截）"
