@@ -12,25 +12,23 @@ core.bili；引擎只消费 OrderSuccess / OrderFailure，并据此决定
 
 from __future__ import annotations
 
-import re
 import threading
 import time
 import uuid
 
 from .bili import (
-    ENCODE,
     BiliError,
-    MAX_BUYERS,
     OrderFailure,
     OrderSuccess,
+    default_encode,
+    is_backoff,
+    is_fatal,
+    normalize_task_buyers,
+    resolve_contact,
 )
 from .util import fmt_time, human_delta, now_ms
 
 MODES = ("timed", "now", "monitor")
-
-# 失败类别里「立刻停」的那几类；其余（risk / soldout / need_manual / retry）
-# 都还有机会，按类别退避后继续抢。
-FATAL_CATEGORIES = ("auth", "buyer", "limit", "closed")
 
 STATUS_TEXT = {
     "pending": "排队中",
@@ -158,17 +156,9 @@ class Engine:
             raise ValueError("请选择场次")
         if not cfg.get("sku_id"):
             raise ValueError("请选择票档")
-        buyers = cfg.get("buyers")
-        if isinstance(buyers, dict):
-            buyers = [buyers]
-        if not buyers:
-            legacy = cfg.get("buyer")
-            buyers = [legacy] if isinstance(legacy, dict) else []
-        buyers = [b for b in buyers if isinstance(b, dict)]
-        if not buyers:
-            raise ValueError("请至少选择一位观演人（从账号同步实名后勾选）")
-        if len(buyers) > MAX_BUYERS:
-            raise ValueError("单订单最多 %d 位观演人" % MAX_BUYERS)
+        # 观演人归一化只有一处实现（dict 包 list / 剔非 dict / 回落老字段 /
+        # 去重保序 / 上限校验），引擎只负责把结果写回任务配置。
+        buyers = normalize_task_buyers(cfg.get("buyers"), cfg.get("buyer"))
         cfg["buyers"] = buyers
         # 每人 1 张，总数 = 选中人数；不再单独接受 count。
         cfg["count"] = len(buyers)
@@ -268,17 +258,16 @@ class Engine:
 
             ctx = {"buyers": buyers, "price": price}
 
-            # 联系人回落与校验：邮寄模式优先用收货人，空则回落第一位观演人。
-            # 联系人字段属于协议约束，T5 会把这段收敛进 bili.resolve_contact。
-            name = str(cfg.get("addr_name") or "").strip() or str(buyers[0].get("name") or "").strip()
-            tel = str(cfg.get("addr_tel") or "").strip() or str(buyers[0].get("tel") or "").strip()
-            if not name:
-                raise RuntimeError("下单需要联系人信息：请填写联系人姓名（电子票也要）")
-            if "*" in tel:
-                raise RuntimeError("联系人手机号是打码的（%s），请在「联系人手机号」填真实号码" % tel)
-            if not re.fullmatch(r"1\d{10}", tel.replace("-", "").replace(" ", "")):
-                raise RuntimeError("联系人手机号格式不对：%s（需要 11 位手机号）" % (tel or "空"))
-            log("联系人：%s %s（请求编码 %s）" % (name, tel, ENCODE))
+            # 联系人回落与校验只有 bili.resolve_contact 一处实现；这里只把
+            # ValueError 翻成任务级失败信息，文案与收敛前逐字一致。
+            try:
+                contact = resolve_contact(cfg, buyers)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+            log("联系人：%s %s（请求编码 %s）" % (
+                contact["name"], contact["tel"],
+                getattr(cli, "encode", None) or default_encode(),
+            ))
 
             mode = cfg["mode"]
             if mode == "timed":
@@ -439,12 +428,12 @@ class Engine:
         def backoff(category: str) -> float:
             """风控类别按指数退避（1s→2s→4s→8s→10s 封顶），其余按 retry_s。
 
-            类别来自客户端：引擎不再认识 -412 / 900001 这类字面量。
+            该不该退避由 bili.is_backoff 判定：引擎不认识失败码，也不列举类别名。
             """
-            if category != "risk":
+            if not is_backoff(category):
                 return retry_s
-            counters["risk"] = counters.get("risk", 0) + 1
-            return min(10.0, 1.0 * (2 ** min(counters["risk"] - 1, 4)))
+            counters["backoff"] = counters.get("backoff", 0) + 1
+            return min(10.0, 1.0 * (2 ** min(counters["backoff"] - 1, 4)))
         lock = threading.Lock()
         order_lock = threading.Lock()
 
@@ -494,10 +483,10 @@ class Engine:
                     if res.order_id:
                         log("下单成功！订单号 %s（第 %d 次尝试）" % (task.order_id, n), "success")
                         return
-                    res = OrderFailure("risk", 0, "返回成功但无订单号（疑似风控拦截）")
+                    res = OrderFailure.risk()
 
                 task.last_error = res.msg or ("失败类别 %s" % res.category)
-                if res.category in FATAL_CATEGORIES:
+                if is_fatal(res.category):
                     log("下单终止：%s（%s）" % (task.last_error, res.category), "error")
                     fatal.set()
                     return
