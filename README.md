@@ -134,7 +134,7 @@ Cookie 只存在本地 `data/state.json`，不上传任何地方。
    - 支持 `https://show.bilibili.com/platform/detail.html?id=1007085`
    - 支持纯数字 ID `1007085`
    - 解析完会列出所有场次（日期 + 票档数 + 售卖状态）和每个票档（价格 / 余票 / 限购）
-3. **选场次和票档** —— 「开抢时间」会自动填成该票档的真实开售时间（服务器返回的 `saleStart`），可以手动改
+3. **选场次和票档** —— 「开抢时间」会自动填成该票档的真实开售时间（服务器返回的 `saleStart`），界面按本机时间显示，可以手动改
 4. **选观演人 + 填联系人** —— 点「从账号同步实名」拉取观演人列表，勾选本单要买的 1–6 位（每人 1 张，整单一起下单；勾选会被记住），再填「联系人姓名 / 联系人手机号」（电子票也要）
 5. **选模式 → 开始抢票** —— 页面上会实时滚动日志
 
@@ -146,16 +146,23 @@ Cookie 只存在本地 `data/state.json`，不上传任何地方。
 
 | 模式 | 用途 | 行为 |
 | --- | --- | --- |
-| **定时开抢** | 已知开售时间 | 对时 → 提前预热连接 → 到点并发下单 |
-| **立刻开抢** | 已经在售 | 直接预热并并发下单 |
-| **蹲票** | 回流票 / 捡漏 | 轮询库存，一旦有票立即下单，失败继续蹲 |
+| **定时开抢** | 已知开售时间 | 对时 → 提前预热连接 → 到点下单 |
+| **立刻开抢** | 已经在售 | 先下单，预热在后台进行 |
+| **蹲票** | 回流票 / 捡漏 | 轮询库存，一旦有票立即下单，失败继续蹲；总时长由「蹲票总时长」限制 |
 
 定时模式的「开抢时间」有两种填法：
 
 - 选中票档后自动填入该票档的 `saleStart`（推荐，这就是真实开售时刻）
 - 手动指定任意时间
 
-时间基准是**服务器时间**，不是你的系统时钟 —— 本机快慢多少都会被对时抵消掉。
+时间基准：**你按本机时间输入和查看，内部统一换算成服务器 epoch**。
+
+- 选中票档自动填入的 `saleStart` 本身就是服务器 epoch，前端不再加偏移；
+- 手动输入的时间会加上最近一次对时 offset；
+- 启动定时任务前会刷新一次 `/api/ntp`；拿不到 60 秒内的有效对时会拒绝启动，不会用 0 偏移猜；
+- 倒计时和进度也使用服务器时基，避免「界面还在倒数、引擎已经开抢」。
+
+细节见 [ADR 0005](docs/adr/0005-time-base-server-epoch.md)。
 
 ---
 
@@ -163,15 +170,15 @@ Cookie 只存在本地 `data/state.json`，不上传任何地方。
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| 并发线程 | `2` | 同时下单的线程数（1–5）。越大越容易撞风控，一般 2–3 够用 |
-| 重试间隔 ms | `120` | 单次失败后隔多久再试 |
-| 预热提前 ms | `1500` | 开抢前多久建立 TLS 连接 |
-| 最长抢票 秒 | `300` | 整个任务的总窗口，超时放弃 |
-| 单轮开抢 秒 | `300 / 120 / 60` | 一轮下单最多打多久（定时 / 立刻 / 蹲票各自默认）。蹲票一轮没抢到要能回到轮询，所以单独限时 |
+| 并发线程 | `2` | worker 数量（1–5）。`single_order` 开启时整个 `submit_order` 串行，调整它不会并行下单；越大越容易撞风控，一般 2–3 够用 |
+| 重试间隔 ms | `120` | 单次失败后隔多久再试；最小 50ms，低于下限会自动按 50ms 执行并记录 warn |
+| 预热提前 ms | `1500` | 开抢前多久建立 TLS 连接；0 表示不预热 |
+| 开抢阶段最长 秒 | `300 / 120 / 60` | 所有模式可配：开始下单后最多尝试多久（定时 / 立刻 / 蹲票默认）。蹲票一轮没抢到要能回到轮询，所以单独限时 |
+| 蹲票总时长 秒 | `1800` | 仅蹲票模式使用：从任务开始起最多蹲多久 |
 | 蹲票轮询 ms | `800` | 蹲票模式查库存的间隔 |
-| 单订单锁 | 开 | 并发线程里只允许一个真正发出 `createV2`，其余在途请求立刻放弃，避免限购 > 1 时下出两张票 |
+| 单订单锁 | 开 | 整个 `submit_order` 串行，避免限购 > 1 时下出两张票；`single_order=false` 才允许并行提交，但可能产生多张订单 |
 | 任务观演人 | 1 位 | 勾选 1–6 位，每人 1 张；下单数量 `count` 自动等于人数，没有单独的「购买数量」 |
-| 下单联系人 | 空 | 联系人姓名 + 手机号，**电子票也必须填**（B 站报「本项目需要联系人信息」就是这里空）；邮寄时兼作收货人，空则回落第一位观演人 |
+| 下单联系人 | 空 | 联系人姓名 + 手机号，**电子票也必须填**（B 站报「本项目需要联系人信息」就是这里空）；空则回落第一位观演人。邮寄模式暂未开放 |
 
 ---
 
@@ -183,7 +190,7 @@ Cookie 只存在本地 `data/state.json`，不上传任何地方。
 用 HTTP `Date` 头做整秒边界探测：连续发若干请求，看服务器返回的秒数什么时候跳变，用跳变点反推真实时间偏移。实测能把误差压到 RTT/2 以内（约 ±70 ms）。开抢按服务器时间算。
 
 **2. 预热（省掉握手）**
-开抢前 `1500 ms` 先把 N 条 TLS 连接建好放进池子（`HostClient.prewarm`）。开抢瞬间直接复用，省掉 TCP + TLS 的 2–3 个 RTT。
+开抢前 `1500 ms` 并行建立 N 条 TLS 连接放进池子（`HostClient.prewarm`，用 `HEAD` 不拉整页），并在开抢前 `100 ms` 截止；剩余不足 `200 ms` 时直接跳过。开抢瞬间直接复用，省掉 TCP + TLS 的 2–3 个 RTT。`立刻开抢` 模式先发首单，预热在后台进行，不阻塞下单。
 
 **3. 精确等待（不靠 `sleep`）**
 最后一段不用 `sleep`：
@@ -197,8 +204,8 @@ Cookie 只存在本地 `data/state.json`，不上传任何地方。
 
 实测开抢时刻与目标偏差 **0 ms**。
 
-**4. 并发 + 单订单锁**
-多线程同时 `prepare → createV2`，谁先成功就停谁；同时用 `single_order` 锁保证并发下**不会重复成单**。
+**4. 并发 worker + 单订单锁**
+多个 worker 共用一把下单锁；默认 `single_order=true` 时整个 `prepare → createV2 → pay` 串行，谁先成功就停谁，保证不会重复成单。`single_order=false` 才允许并行提交，但可能产生多张订单，不建议普通用户使用。
 
 ---
 
@@ -222,6 +229,8 @@ POST /api/ticket/order/pay?project_id=<项目>
      └─ 支付参数 → 拼出支付链接
 ```
 
+支付参数返回的 `pay_url` 只接受 `https://` + `bilibili.com` 及其子域名；不符合白名单（例如 `javascript:`、`data:`、其他网站）时会回落到订单详情页链接，不影响你继续在订单页支付。
+
 几个实测踩过的坑，已写进代码：
 
 - 列表接口必须带 `platform=web`、`area=<数字>`、`p_type=0`，否则返回 `param missing error`
@@ -237,22 +246,54 @@ POST /api/ticket/order/pay?project_id=<项目>
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/health` | 服务状态、登录态、账号信息 |
-| `GET` | `/api/session` | 当前会话（是否登录、用户信息） |
+| `GET` | `/api/health` | 匿名探活：只返回 `ok`、`version`、`server_time` |
+| `GET` | `/api/session` | 当前会话（是否登录、用户信息，需要 Cookie） |
 | `POST` | `/api/login/cookie` | 粘贴 Cookie 登录 |
 | `POST` | `/api/login/browser` | 启动一键浏览器登录 |
 | `GET` | `/api/login/browser/status` | 一键登录进度（轮询） |
 | `POST` | `/api/login/browser/cancel` | 取消一键登录 |
 | `POST` | `/api/logout` | 退出登录 |
-| `POST` | `/api/parse` | 解析会员购链接 |
+| `POST` | `/api/parse` | 解析会员购链接（响应已剥离内部 `raw` 字段） |
 | `GET` | `/api/buyers` | 拉取观演人列表 |
 | `GET` | `/api/roster` | 读取任务观演人小队（只存 ID） |
 | `POST` | `/api/roster` | 保存任务观演人小队 |
 | `GET` | `/api/ntp` | 对时（返回偏移与 RTT） |
+| `GET` | `/api/diagnose` | 项目状态体检（在售 / 售罄 / 限流） |
+| `GET` | `/api/probe` | 单次 `prepare` 探针（只验能否拿到 token，不产生订单） |
 | `POST` | `/api/task` | 开始抢票任务 |
 | `POST` | `/api/task/stop` | 停止任务 |
 | `GET` | `/api/tasks` | 任务列表与状态 |
-| `GET` | `/api/events` | SSE 实时日志流 |
+| `GET` | `/api/events` | SSE 实时日志流（需要 Cookie） |
+
+### 本地 API 鉴权
+
+除 `GET /api/health` 外，所有 `/api/*` 都要求 `ap_session` Cookie。启动时会生成或复用 `data/api-token`；第一次打开页面后浏览器会自动带上 Cookie，脚本/`curl` 需要自己读取 token：
+
+```powershell
+$token = (Get-Content data/api-token -Raw).Trim()
+
+# GET
+Invoke-RestMethod -Uri http://127.0.0.1:8765/api/session `
+  -Headers @{ Cookie = "ap_session=$token" }
+
+# POST（必须是 application/json）
+Invoke-RestMethod -Uri http://127.0.0.1:8765/api/task/stop -Method Post `
+  -ContentType 'application/json' -Body '{"id":"任务ID"}' `
+  -Headers @{ Cookie = "ap_session=$token" }
+```
+
+```powershell
+# curl.exe 也可以用同一个 $token
+curl.exe -H "Cookie: ap_session=$token" http://127.0.0.1:8765/api/session
+```
+
+```bat
+:: cmd.exe（从 token 文件读第一行）
+set /p TOKEN=<data\api-token
+curl.exe -H "Cookie: ap_session=%TOKEN%" http://127.0.0.1:8765/api/session
+```
+
+`data/api-token` 是本机秘密，不要提交、分享或贴到日志里；服务启动日志只打印文件路径。`POST` 缺少 `Content-Type: application/json` 会返回 415，缺少/错误 Cookie 返回 403。
 
 ---
 
@@ -280,6 +321,8 @@ web/
 
 data/                  运行时数据（自动生成，已 gitignore）
   state.json           Cookie / 任务观演人小队（只存 ID）
+  api-token            本地 API 的 ap_session token（秘密）
+  app.log              stdout/stderr 镜像；运行中超过 2 MB 轮转为 app.log.1
   browser-profile/     一键登录用的独立浏览器配置
 ```
 
@@ -309,6 +352,7 @@ data/                  运行时数据（自动生成，已 gitignore）
 - **只监听 `127.0.0.1`**，默认不对外暴露。改成 `0.0.0.0` 等于把带登录态的接口开放给整个局域网，别这么干。
 - **Cookie 等同账号密码**。`data/state.json` 里是明文的，别提交到 Git、别发给别人（`.gitignore` 已经挡掉了）。
 - **`data/browser-profile` 是一整个浏览器配置**，里面同样有登录态。分享项目时把这个目录排除掉。
+- **`data/app.log` 运行中超过 2 MB 会自动轮转为 `app.log.1`**；日志里的联系人手机号会打码，但 `data/state.json` 的 Cookie 仍是明文，别外传。
 - 抢票结果以 bilibili 服务端返回为准。本工具只负责**把请求在正确的时间发出去**，抢不抢得到还取决于库存、风控和运气。
 
 ---

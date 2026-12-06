@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from core.bili import BiliClient, OrderFailure, OrderSuccess
+from core.bili import BiliClient, OrderFailure, OrderSuccess, order_pay_url
 from core.store import Store
 from tests.support.fake_show_server import FakeShowServer
 
@@ -73,7 +73,7 @@ class SubmitOrderWireFormatTest(SubmitOrderCase):
     def test_body_matches_t2_golden_and_returns_typed_success(self):
         self.server.route(PREPARE, {"errno": 0, "data": {"token": "tok-1"}})
         self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": 456, "pay_money": 10000}})
-        self.server.route(PAY, {"errno": 0, "data": {"pay_url": "https://pay.example/456"}})
+        self.server.route(PAY, {"errno": 0, "data": {"pay_url": "https://pay.bilibili.com/456"}})
         buyers = self.sample_buyers()
 
         out, lo, hi = self.calibrated_window(lambda: self.client.submit_order(
@@ -84,7 +84,7 @@ class SubmitOrderWireFormatTest(SubmitOrderCase):
         self.assertIsInstance(out, OrderSuccess)
         self.assertEqual(out.order_id, 456)
         self.assertEqual(out.pay_money, 10000)
-        self.assertEqual(out.pay_url, "https://pay.example/456")
+        self.assertEqual(out.pay_url, "https://pay.bilibili.com/456")
 
         # token 由调用方给出时, submit_order 不得再发 prepare
         self.assertEqual(self.server.requests_for(PREPARE), [])
@@ -157,6 +157,59 @@ class SubmitOrderWireFormatTest(SubmitOrderCase):
         self.assertEqual(prep.query["project_id"], ["100"])
         self.assertEqual(self.server.last_request(CREATE_V2).json()["token"], "tok-from-prepare")
 
+    def test_contact_tel_overrides_empty_first_buyer_tel(self):
+        self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": 321}})
+        self.server.route(PAY, {"errno": 0, "data": {}})
+        buyer = dict(self.sample_buyers()[0], tel="")
+
+        out = self.client.submit_order(
+            project_id=100, screen_id=200, sku_id=300, count=1, price=5000,
+            buyers=[buyer],
+            deliver_cfg={
+                "deliver": "electronic",
+                "addr_name": "联系人",
+                "addr_tel": "138-0013-8000",
+            },
+            token="tok",
+        )
+
+        self.assertIsInstance(out, OrderSuccess)
+        body = self.server.last_request(CREATE_V2).json()
+        info = json.loads(body["deliver_info"])
+        self.assertEqual(info["tel"], "13800138000")
+        self.assertEqual(body["tel"], "13800138000", "顶层 tel 必须优先用联系人手机号")
+
+    def test_masked_contact_tel_is_buyer_failure_without_create(self):
+        out = self.client.submit_order(
+            project_id=100, screen_id=200, sku_id=300, count=1, price=5000,
+            buyers=[self.sample_buyers()[0]],
+            deliver_cfg={
+                "deliver": "electronic",
+                "addr_name": "联系人",
+                "addr_tel": "138****0000",
+            },
+            token="tok",
+        )
+
+        self.assertIsInstance(out, OrderFailure)
+        self.assertEqual(out.category, "buyer")
+        self.assertIn("打码", out.msg)
+        self.assertEqual(self.server.requests_for(CREATE_V2), [])
+
+    def test_prepare_without_token_skips_create_v2(self):
+        self.server.route(PREPARE, {"errno": 0, "data": {}})
+
+        out = self.client.submit_order(
+            project_id=100, screen_id=200, sku_id=300, count=1, price=5000,
+            buyers=[self.sample_buyers()[0]], deliver_cfg={"deliver": "electronic"},
+        )
+
+        self.assertIsInstance(out, OrderFailure)
+        self.assertEqual(out.category, "retry")
+        self.assertIn("prepare 未返回 token", out.msg)
+        self.assertEqual(len(self.server.requests_for(PREPARE)), 1)
+        self.assertEqual(self.server.requests_for(CREATE_V2), [], "无 token 不得创建订单")
+
     def test_express_deliver_info_keeps_address_fields(self):
         self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": 1}})
         self.server.route(PAY, {"errno": 0, "data": {}})
@@ -171,6 +224,48 @@ class SubmitOrderWireFormatTest(SubmitOrderCase):
         self.assertEqual((info["name"], info["tel"]), ("收件人", "13700000000"))
         self.assertEqual((info["addr_id"], info["addr"], info["addr_detail"]),
                          (5, "上海市", "xx路1号"))
+
+
+class PayUrlAllowlistTest(SubmitOrderCase):
+    """SPEC-009：支付链接只允许 https + bilibili.com 子域，否则回落订单页。"""
+
+    def submit_with_pay_url(self, pay_url):
+        self.server.route(CREATE_V2, {"errno": 0, "data": {"order_id": "ORD-ALLOW"}})
+        self.server.route(PAY, {"errno": 0, "data": {"pay_url": pay_url}})
+        return self.client.submit_order(
+            project_id=100, screen_id=200, sku_id=300, count=1, price=5000,
+            buyers=[self.sample_buyers()[0]],
+            deliver_cfg={"deliver": "electronic"},
+            token="tok",
+        )
+
+    def test_javascript_scheme_falls_back_to_order_detail(self):
+        out = self.submit_with_pay_url("javascript:alert(1)")
+        self.assertIsInstance(out, OrderSuccess)
+        self.assertEqual(out.pay_url, order_pay_url("ORD-ALLOW"))
+
+    def test_foreign_host_falls_back_to_order_detail(self):
+        out = self.submit_with_pay_url("https://evil.example/pay")
+        self.assertIsInstance(out, OrderSuccess)
+        self.assertEqual(out.pay_url, order_pay_url("ORD-ALLOW"))
+
+    def test_plain_http_is_rejected(self):
+        out = self.submit_with_pay_url("http://pay.bilibili.com/pay")
+        self.assertEqual(out.pay_url, order_pay_url("ORD-ALLOW"))
+
+    def test_bilibili_subdomain_is_kept(self):
+        out = self.submit_with_pay_url("https://pay.bilibili.com/abc?x=1")
+        self.assertEqual(out.pay_url, "https://pay.bilibili.com/abc?x=1")
+
+    def test_malformed_url_falls_back(self):
+        out = self.submit_with_pay_url("https://[::1")
+        self.assertEqual(out.pay_url, order_pay_url("ORD-ALLOW"))
+
+    def test_fallback_url_shape_is_stable(self):
+        self.assertEqual(
+            order_pay_url("ORD-9"),
+            "https://show.bilibili.com/platform/orderDetail.html?orderId=ORD-9",
+        )
 
 
 class SubmitOrderFailureTest(SubmitOrderCase):

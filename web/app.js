@@ -16,11 +16,19 @@
     mode: 'timed',
     running: null,
     offsetMs: 0,
+    offsetAt: 0, // 最近一次拿到有效对时结果的本地时刻
     serverRtt: 0,
     buyers: [],
     roster: [],
     busy: false,
   };
+
+  // offset 超过这个年龄就不允许直接用手动输入启动定时任务。
+  const OFFSET_FRESH_MS = 60000;
+
+  // 切换模式时按票据约定重置开抢阶段时长；蹲票总时长只对 monitor 有意义。
+  const FIRE_SECONDS_DEFAULTS = { timed: 300, now: 120, monitor: 60 };
+  const MONITOR_MAX_SECONDS_DEFAULT = 1800;
 
   /* ---------------- 基础工具 ---------------- */
 
@@ -62,6 +70,11 @@
       pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
 
+  /** 当前服务器时刻（epoch ms）：所有倒计时/进度都走这里，不直接比本地 Date.now()。 */
+  function serverNowMs() {
+    return Date.now() + STATE.offsetMs;
+  }
+
   function fmtCountdown(sec) {
     sec = Math.max(0, Math.floor(sec));
     const d = Math.floor(sec / 86400);
@@ -76,6 +89,20 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
     }[c]));
+  }
+
+  // 与后端 safe_pay_url 同规则：只放行 https + bilibili.com 子域。
+  // 校验失败返回空串，调用方只渲染文本，绝不生成可点击 href。
+  function safeHref(url) {
+    try {
+      const u = new URL(String(url || ''));
+      if (u.protocol !== 'https:') return '';
+      const host = u.hostname.toLowerCase();
+      if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) return u.href;
+    } catch (e) {
+      return '';
+    }
+    return '';
   }
 
   /* ---------------- 账号 ---------------- */
@@ -218,6 +245,8 @@
     try {
       const d = await post('/api/parse', { url });
       STATE.project = d.project;
+      // 新链接重新开始：之前手动改过的时间/来源标记不能带进新场次。
+      resetTargetSource();
       renderProject(d.project);
       toast('解析成功：' + (d.project.name || d.project.project_id), 'ok');
       syncTime();
@@ -314,20 +343,42 @@
     syncBuyerChecks();
   }
 
-  /** 选中票档后，若用户没手动改过开抢时间，就用该票档真实开售时间填进去。 */
+  function resetTargetSource() {
+    const input = $('target-time');
+    if (!input) return;
+    delete input.dataset.touched;
+    delete input.dataset.targetSource;
+    delete input.dataset.targetServerMs;
+  }
+
+  /**
+   * 选中票档后，若用户没手动改过开抢时间，就用该票档真实开售时间填进去。
+   * 自动填入的值已经是服务器 epoch，必须原样保存；界面只按本机时间显示。
+   */
   function autofillTarget(sku) {
     const input = $('target-time');
     if (!input || input.dataset.touched === '1') return;
     if (!sku || !sku.sale_start) return;
     input.value = fmtLocal(new Date(sku.sale_start));
+    input.dataset.targetSource = 'sale_start';
+    input.dataset.targetServerMs = String(sku.sale_start);
     const hint = $('target-hint');
     if (hint) {
-      const past = sku.sale_start < Date.now();
+      const past = Number(sku.sale_start) < serverNowMs();
       hint.textContent = past
         ? '该票档已开售，可改为「立刻开抢」'
-        : '已按票档开售时间自动填入，可手动修改';
+        : '已按票档开售时间自动填入（本机时间显示），可手动修改';
       hint.className = 'hint' + (past ? ' warn' : '');
     }
+  }
+
+  /** 用户手动改时间/点快捷按钮：来源切到手动，清掉自动填入的服务器值。 */
+  function markTargetManual() {
+    const input = $('target-time');
+    if (!input) return;
+    input.dataset.touched = '1';
+    input.dataset.targetSource = 'manual';
+    delete input.dataset.targetServerMs;
   }
 
   /* ---------------- 实名 ---------------- */
@@ -411,11 +462,8 @@
     if (!box) return;
     const msgs = [];
     const sku = STATE.sku;
-    if (n > 1 && sku && sku.limit && n > sku.limit) {
+    if (sku && sku.limit && n > sku.limit) {
       msgs.push('该票档限购 ' + sku.limit + ' 张，已选 ' + n + ' 人，下单可能被拒');
-    }
-    if (n > 1 && $('deliver') && $('deliver').value === 'express') {
-      msgs.push('邮寄收货人用联系人信息，空则取第一位观演人');
     }
     const cn = $('contact-name') && $('contact-name').value.trim();
     const ct = $('contact-tel') && $('contact-tel').value.trim();
@@ -466,10 +514,8 @@
     document.querySelectorAll('.monitor-only').forEach((n) => {
       n.classList.toggle('hidden', mode !== 'monitor');
     });
-    const maxInput = $('opt-max');
-    if (mode === 'monitor') maxInput.value = 1800;
-    else if (mode === 'now') maxInput.value = 120;
-    else if (!maxInput.dataset.touched) maxInput.value = 300;
+    $('opt-fire').value = FIRE_SECONDS_DEFAULTS[mode] || 300;
+    $('opt-max').value = MONITOR_MAX_SECONDS_DEFAULT;
   }
 
   /* ---------------- 任务 ---------------- */
@@ -480,6 +526,11 @@
     const skuId = $('sku-select').value;
     if (!skuId) throw new Error('请选择票档');
     const screenId = $('screen-select').value || (p.screens[0] && p.screens[0].id) || 0;
+    const sku = (p.skus || []).find((k) => String(k.id) === String(skuId));
+    const skuScreen = sku && Number(sku.screen_id);
+    if (skuScreen && Number(screenId) && Number(screenId) !== skuScreen) {
+      throw new Error('场次与票档不匹配，请重新选择');
+    }
 
     const picked = selectedBuyerIds()
       .map((id) => STATE.buyers.find((b) => String(b.id) === id))
@@ -511,37 +562,64 @@
       project_id: p.project_id,
       screen_id: Number(screenId) || 0,
       sku_id: Number(skuId),
+      sku_screen_id: skuScreen || 0,
       buyers,
       addr_name: cname,
       addr_tel: ctel,
       deliver: $('deliver').value,
       concurrency: Math.max(1, Math.min(5, Number($('opt-concurrency').value) || 2)),
-      retry_ms: Math.max(0, Number($('opt-retry').value) || 0),
+      retry_ms: Math.max(50, Number($('opt-retry').value) || 50),
       lead_ms: Math.max(0, Number($('opt-lead').value) || 0),
-      max_seconds: Math.max(10, Number($('opt-max').value) || 300),
+      fire_seconds: Math.max(1, Number($('opt-fire').value) || 1),
       monitor_ms: Math.max(200, Number($('opt-monitor').value) || 800),
     };
+    if (STATE.mode === 'monitor') {
+      cfg.max_seconds = Math.max(10, Number($('opt-max').value) || MONITOR_MAX_SECONDS_DEFAULT);
+    }
 
     if (STATE.mode === 'timed') {
-      const v = $('target-time').value;
+      const input = $('target-time');
+      const v = input.value;
       if (!v) throw new Error('请选择开抢时间');
-      const ts = new Date(v).getTime();
-      if (!ts || Number.isNaN(ts)) throw new Error('开抢时间格式不正确');
-      if (ts < Date.now() - 30000) throw new Error('开抢时间已经过去了');
-      cfg.target_ms = ts;
+      const localMs = new Date(v).getTime();
+      if (!localMs || Number.isNaN(localMs)) throw new Error('开抢时间格式不正确');
+
+      // 来源必须显式记录：自动填入的 saleStart 本身是服务器 epoch，不能加 offset；
+      // 手动输入的是本机墙钟，必须加当前 offset 才是服务器 epoch。
+      const source = input.dataset.targetSource === 'sale_start' ? 'sale_start' : 'manual';
+      let targetServerMs;
+      if (source === 'sale_start') {
+        targetServerMs = Number(input.dataset.targetServerMs);
+        if (!Number.isFinite(targetServerMs) || targetServerMs <= 0) {
+          throw new Error('开抢时间来源异常，请重新选择票档');
+        }
+      } else {
+        targetServerMs = localMs + STATE.offsetMs;
+      }
+      if (!Number.isFinite(targetServerMs)) throw new Error('开抢时间格式不正确');
+      targetServerMs = Math.round(targetServerMs);
+      if (targetServerMs < serverNowMs() - 60000) throw new Error('开抢时间已经过去了');
+      cfg.target_server_ms = targetServerMs;
     }
     return cfg;
   }
 
   async function startTask() {
     if (STATE.busy) return;
-    let cfg;
-    try { cfg = collectCfg(); } catch (e) { return toast(e.message, 'err'); }
-
     STATE.busy = true;
     const btn = $('btn-start');
     btn.disabled = true; btn.textContent = '启动中…';
     try {
+      let cfg;
+      try {
+        // 定时任务依赖 offset 把本机输入换成服务器 epoch；启动前必须刷新一次，
+        // 过期且刷新失败时宁可不启动，也不能用 0 偏移猜。
+        if (STATE.mode === 'timed') await ensureFreshTime();
+        cfg = collectCfg();
+      } catch (e) {
+        toast(e.message, 'err');
+        return;
+      }
       const d = await post('/api/task', { cfg });
       STATE.running = d.task;
       renderRun(d.task);
@@ -583,7 +661,7 @@
     badge.className = 'badge ' + (STATUS_CLASS[st] || 'idle');
     badge.textContent = task.status_text || st;
     $('run-detail').textContent = task.detail || '';
-    $('run-meta').textContent = '开抢时间 ' + (task.fire_at ? fmtClock(task.fire_at) : '立即') +
+    $('run-meta').textContent = '开抢时间（本机时间） ' + (task.fire_at ? fmtClock(task.fire_at) : '立即') +
       (task.attempts ? ' ｜ 已尝试 ' + task.attempts + ' 次' : '');
 
     const active = ['pending', 'preparing', 'waiting', 'firing', 'monitoring'].includes(st);
@@ -594,8 +672,14 @@
     if (st === 'success' && task.order_id) {
       box.className = 'result ok';
       box.classList.remove('hidden');
+      const payHref = safeHref(task.pay_url);
+      const payLine = task.pay_url
+        ? (payHref
+          ? '支付入口：<a href="' + escapeHtml(payHref) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(task.pay_url) + '</a><br>'
+          : '支付入口：' + escapeHtml(task.pay_url) + '（链接未通过校验，请到订单页支付）<br>')
+        : '';
       box.innerHTML = '抢票成功！订单号 <b>' + escapeHtml(task.order_id) + '</b><br>' +
-        (task.pay_url ? '支付入口：<a href="' + escapeHtml(task.pay_url) + '" target="_blank" rel="noopener">' + escapeHtml(task.pay_url) + '</a><br>' : '') +
+        payLine +
         '请在订单页 15 分钟内完成支付。';
     } else if (st === 'failed') {
       box.className = 'result err';
@@ -623,10 +707,13 @@
       else { cd.textContent = '--:--:--'; cd.classList.remove('hot'); bar.style.width = '0%'; }
       return;
     }
-    const remain = (t.fire_at - Date.now()) / 1000;
+    // fire_at / created_at 都来自引擎：fire_at 是服务器 epoch，created_at 是
+    // 引擎本机时刻。两者都先换算到服务器时基再比较，倒计时/进度才不会差 offset。
+    const remain = (t.fire_at - serverNowMs()) / 1000;
     cd.textContent = remain > 0 ? fmtCountdown(remain) : '00:00:00';
     cd.classList.toggle('hot', remain <= 10);
-    const total = Math.max(1, (t.fire_at - t.created_at) / 1000);
+    const startServer = t.created_at + STATE.offsetMs;
+    const total = Math.max(1, (t.fire_at - startServer) / 1000);
     const pct = Math.max(0, Math.min(100, 100 - (remain / total) * 100));
     bar.style.width = pct.toFixed(1) + '%';
   }
@@ -671,16 +758,45 @@
 
   /* ---------------- 对时 ---------------- */
 
-  async function syncTime() {
+  function renderNtpChip() {
+    const chip = $('chip-ntp');
+    chip.textContent = '对时 ' + (STATE.offsetMs >= 0 ? '+' : '') + STATE.offsetMs.toFixed(0) + 'ms / RTT ' + STATE.serverRtt.toFixed(0) + 'ms';
+    chip.className = 'chip ' + (Math.abs(STATE.offsetMs) < 800 ? 'ok' : 'warn');
+  }
+
+  async function syncTime(opts = {}) {
     try {
       const d = await api('/api/ntp');
       const s = d.sync || {};
-      STATE.offsetMs = s.offset_ms || 0;
-      STATE.serverRtt = s.rtt_ms || 0;
-      const chip = $('chip-ntp');
-      chip.textContent = '对时 ' + (STATE.offsetMs >= 0 ? '+' : '') + STATE.offsetMs.toFixed(0) + 'ms / RTT ' + STATE.serverRtt.toFixed(0) + 'ms';
-      chip.className = 'chip ' + (Math.abs(STATE.offsetMs) < 800 ? 'ok' : 'warn');
-    } catch (e) { /* 静默 */ }
+      const offset = Number(s.offset_ms);
+      if (!Number.isFinite(offset)) throw new Error('对时返回无效');
+      STATE.offsetMs = offset;
+      STATE.serverRtt = Number(s.rtt_ms) || 0;
+      // age_s 是服务端上次成功对时距今的秒数。用它恢复 offsetAt，才能识别
+      // 「HTTP 200 但本次 sync 失败、只返回旧 offset」的情况。
+      if (typeof s.age_s === 'number' && Number.isFinite(s.age_s)) {
+        STATE.offsetAt = Date.now() - Math.max(0, s.age_s) * 1000;
+      } else {
+        STATE.offsetAt = 0;
+      }
+      renderNtpChip();
+      return true;
+    } catch (e) {
+      if (opts.throwOnError) throw e;
+      return false; /* 后台对时失败静默，启动前由 ensureFreshTime 统一拦截 */
+    }
+  }
+
+  function offsetIsFresh() {
+    return !!STATE.offsetAt && Date.now() - STATE.offsetAt <= OFFSET_FRESH_MS;
+  }
+
+  async function ensureFreshTime() {
+    // 定时任务启动前刷新一次；刷新失败但本地 offset 仍新鲜时允许继续。
+    try { await syncTime({ throwOnError: true }); } catch (e) { /* 下面统一判断 */ }
+    if (!offsetIsFresh()) {
+      throw new Error('无法获取有效的服务器时间，请稍后重试');
+    }
   }
 
   function clockTick() {
@@ -692,6 +808,8 @@
 
   async function boot() {
     $('target-time').value = fmtLocal(new Date(Date.now() + 5 * 60 * 1000));
+    // 默认值来源是手动，但不算「用户改过」，这样选票档时仍可被 saleStart 自动覆盖。
+    $('target-time').dataset.targetSource = 'manual';
 
     $('btn-cookie').onclick = doLogin;
     $('btn-logout').onclick = doLogout;
@@ -719,13 +837,11 @@
         const sec = Number(b.dataset.plus);
         const t = $('target-time');
         t.value = fmtLocal(new Date(Date.now() + sec * 1000));
-        t.dataset.touched = '1';
+        markTargetManual();
       };
     });
 
-    $('target-time').addEventListener('input', (e) => { e.target.dataset.touched = '1'; });
-
-    $('opt-max').addEventListener('input', (e) => { e.target.dataset.touched = '1'; });
+    $('target-time').addEventListener('input', markTargetManual);
 
     switchMode('timed');
     renderRun(null);

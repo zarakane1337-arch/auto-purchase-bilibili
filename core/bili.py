@@ -13,10 +13,10 @@ from __future__ import annotations
 import json
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from .httpc import DEFAULT_UA, HostClient, TimeSync
-from .util import now_ms, to_ms
+from .util import mask_phone, now_ms, to_ms
 
 SHOW_HOST = "show.bilibili.com"
 PASSPORT_HOST = "passport.bilibili.com"
@@ -528,18 +528,20 @@ class BiliClient:
             })
         return out
 
-    def resolve_buyer(self, project_id: int, buyer: dict) -> dict:
-        """把用户填的实名信息匹配成下单用的 buyer_info。"""
+    def resolve_buyer(self, project_id: int, buyer: dict, buyer_list=None) -> dict:
+        """把用户填的实名信息匹配成下单用的 buyer_info。
+
+        `buyer_list` 可由调用方传入，批量解析时只查一次观演人接口；不传则
+        保持旧调用兼容，由本函数自己查。查询失败（如 -101 登录失效）不再
+        吞成空列表，交给上层按接口错误处理。
+        """
         name = str(buyer.get("name") or "").strip()
         tel = str(buyer.get("tel") or "").strip()
         pid = str(buyer.get("personal_id") or "").strip().upper()
         id_type = _int(buyer.get("id_type", 0))
         info = {"name": name, "tel": tel, "personal_id": pid, "id_type": id_type, "id": 0}
 
-        try:
-            lst = self.buyer_list(project_id)
-        except BiliError:
-            lst = []
+        lst = self.buyer_list(project_id) if buyer_list is None else buyer_list
 
         # 只给了观演人 id（roster 里存的就是 id）：从 nomask 列表补全姓名/手机号/证件号
         if buyer.get("id"):
@@ -568,10 +570,14 @@ class BiliClient:
         return info
 
     def resolve_buyers(self, project_id: int, buyers: list) -> list:
-        """逐个匹配任务观演人；只有完全没身份可查才报错，缺 id 交给上层警告。"""
+        """逐个匹配任务观演人；列表只查一次，缺 id/证件才报错。"""
+        items = list(buyers or [])
+        if not items:
+            return []
+        lst = self.buyer_list(project_id)
         out = []
-        for i, b in enumerate(buyers, 1):
-            info = self.resolve_buyer(project_id, b or {})
+        for i, b in enumerate(items, 1):
+            info = self.resolve_buyer(project_id, b or {}, lst)
             if not info.get("personal_id") and not info.get("id"):
                 raise BiliError(-1, "第 %d 位观演人实名信息不完整：需要身份证号（或从账号同步观演人）" % i)
             out.append(info)
@@ -654,9 +660,10 @@ class BiliClient:
             "requestSource": "neul-next",
             "clickPosition": self._click_position(now),
             # 联系人（姓名/手机号）同时放在顶层 buyer / tel，
-            # 电子票也走这两个字段校验；deliver_info 只管邮寄地址。
+            # 电子票也走这两个字段校验；顶层 tel 必须优先用联系人手机号，
+            # 否则第一位观演人没手机号时会被拒「本项目需要联系人信息」。
             "buyer": str(first.get("id") or ""),
-            "tel": str(first.get("tel") or ""),
+            "tel": str(deliver_info.get("tel") or first.get("tel") or ""),
         }
         if extra:
             body.update(extra)
@@ -714,7 +721,11 @@ class BiliClient:
                 deliver_cfg or {}, buyer_info[0] if buyer_info else {})
             if not token:
                 prep = self.prepare(project_id, screen_id, sku_id, count, extra=extra)
-                token = str(prep.get("token") or prep.get("prepare_token") or "")
+                token = str(prep.get("token") or prep.get("prepare_token") or "").strip()
+                if not token:
+                    # prepare 成功但没 token：继续 createV2 只会撞风控/缺参，
+                    # 按可重试失败返回，绝不多发一次下单请求。
+                    return OrderFailure("retry", -1, "prepare 未返回 token")
             res = self.create_order(
                 project_id, screen_id, sku_id, count, price,
                 buyer_info, deliver_info, token, extra=extra,
@@ -753,7 +764,7 @@ class BiliClient:
         except Exception:
             # 支付参数拿不到不影响「已经成单」这个事实，退回订单详情页链接。
             pass
-        return OrderSuccess(order_id, pay_url, pay_money)
+        return OrderSuccess(order_id, safe_pay_url(order_id, pay_url), pay_money)
 
 
 def resolve_contact(deliver_cfg: dict | None, buyers) -> dict:
@@ -772,12 +783,13 @@ def resolve_contact(deliver_cfg: dict | None, buyers) -> dict:
             break
     name = str(cfg.get("addr_name") or "").strip() or str(first.get("name") or "").strip()
     tel = str(cfg.get("addr_tel") or "").strip() or str(first.get("tel") or "").strip()
+    tel = tel.replace("-", "").replace(" ", "")
     if not name:
         raise ValueError("下单需要联系人信息：请填写联系人姓名（电子票也要）")
     if "*" in tel:
         raise ValueError("联系人手机号是打码的（%s），请在「联系人手机号」填真实号码" % tel)
-    if not re.fullmatch(r"1\d{10}", tel.replace("-", "").replace(" ", "")):
-        raise ValueError("联系人手机号格式不对：%s（需要 11 位手机号）" % (tel or "空"))
+    if not re.fullmatch(r"1\d{10}", tel):
+        raise ValueError("联系人手机号格式不对：%s（需要 11 位手机号）" % (mask_phone(tel) or "空"))
     return {"name": name, "tel": tel}
 
 
@@ -863,3 +875,23 @@ def normalize_task_buyers(buyers, legacy_buyer=None, max_n: int = MAX_BUYERS) ->
 
 def order_pay_url(order_id) -> str:
     return "https://show.bilibili.com/platform/orderDetail.html?orderId=%s" % quote(str(order_id))
+
+
+def safe_pay_url(order_id, candidate) -> str:
+    """只接受 https + bilibili.com 子域的支付链接；其余回落到订单详情页。
+
+    支付参数接口返回的 URL 会被放进前端 href。HTML 转义挡不住
+    `javascript:`/`data:` 这类 scheme，所以必须在进入 OrderSuccess 前
+    按 host 白名单收口；回落订单页不影响用户继续支付。
+    """
+    fallback = order_pay_url(order_id)
+    try:
+        parsed = urlparse(str(candidate or "").strip())
+        if parsed.scheme != "https":
+            return fallback
+        host = (parsed.hostname or "").lower()
+    except (TypeError, ValueError):
+        return fallback
+    if host == "bilibili.com" or host.endswith(".bilibili.com"):
+        return str(candidate)
+    return fallback

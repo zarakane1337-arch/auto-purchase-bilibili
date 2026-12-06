@@ -57,6 +57,21 @@ class Resp:
 
 DEFAULT_PORTS = {"https": 443, "http": 80}
 
+# 对时总预算与 offset 新鲜阈值。8s 是任务启动可接受的最长阻塞；
+# 60s 内的 offset 视为可复用，不必每次启动都跑满 6 轮。
+SYNC_BUDGET_S = 8.0
+SYNC_FRESH_S = 60.0
+
+# 连接级异常才允许在传输层重试（且只限幂等的 GET）。
+# RemoteDisconnected 表示服务端已关闭连接；BrokenPipe/Reset 是同一个问题的不同表现。
+_CONNECTION_ERRORS = (
+    http.client.RemoteDisconnected,
+    BrokenPipeError,
+    ConnectionResetError,
+    # Windows 上被服务端关闭的连接通常表现为 WinError 10053。
+    ConnectionAbortedError,
+)
+
 
 class HostClient:
     """单个 host 的 keep-alive 连接池 + 简洁的 get/post 门面。
@@ -115,6 +130,35 @@ class HostClient:
         except Exception:
             pass
 
+    def _apply_timeout(self, conn, timeout) -> None:
+        """把 per-request timeout 真正下传到已建立的 socket。
+
+        `conn.timeout` 只影响下一次建连；池化连接必须改 `conn.sock` 才生效。
+        """
+        if not timeout:
+            return
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+        except Exception:
+            pass
+        try:
+            conn.timeout = timeout
+        except Exception:
+            pass
+
+    def _restore_timeout(self, conn) -> None:
+        """归还连接前恢复默认超时，避免把短超时泄漏给下一个请求。"""
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(self.timeout)
+        except Exception:
+            pass
+        try:
+            conn.timeout = self.timeout
+        except Exception:
+            pass
+
     def close_all(self) -> None:
         with self._lock:
             pool, self._pool = self._pool, []
@@ -148,31 +192,42 @@ class HostClient:
             if "Content-Type" not in hdrs:
                 hdrs["Content-Type"] = "application/json; charset=utf-8"
 
-        conn = self._acquire()
-        if timeout:
+        method = method.upper()
+        # GET 是幂等的：池中空闲连接被服务端关掉时，重连重试一次是安全的。
+        # POST 会产生订单，传输层绝不自动重试。
+        attempts = 2 if method == "GET" else 1
+        for attempt in range(attempts):
+            conn = self._acquire()
+            self._apply_timeout(conn, timeout)
+            got_response = False
+            t0 = time.time()
             try:
-                conn.timeout = timeout
-            except Exception:
-                pass
-        t0 = time.time()
-        try:
-            conn.request(method, path, body=body, headers=hdrs)
-            raw = conn.getresponse()
-            data = raw.read()
-            elapsed = time.time() - t0
-            h = {}
-            rawh = []
-            for k, v in raw.getheaders():
-                rawh.append((k, v))
-                h[k.lower()] = v
-            if raw.will_close:
+                conn.request(method, path, body=body, headers=hdrs)
+                raw = conn.getresponse()
+                got_response = True
+                data = raw.read()
+                elapsed = time.time() - t0
+                h = {}
+                rawh = []
+                for k, v in raw.getheaders():
+                    rawh.append((k, v))
+                    h[k.lower()] = v
+                if raw.will_close:
+                    self._discard(conn)
+                else:
+                    self._restore_timeout(conn)
+                    self._release(conn)
+                return Resp(raw.status, h, rawh, data, elapsed)
+            except Exception as exc:
                 self._discard(conn)
-            else:
-                self._release(conn)
-            return Resp(raw.status, h, rawh, data, elapsed)
-        except Exception:
-            self._discard(conn)
-            raise
+                retryable = (
+                    attempt + 1 < attempts
+                    and not got_response
+                    and isinstance(exc, _CONNECTION_ERRORS)
+                )
+                if not retryable:
+                    raise
+        raise RuntimeError("unreachable")  # pragma: no cover
 
     def get(self, path, params=None, headers=None, timeout=None) -> Resp:
         return self.request("GET", path, params=params, headers=headers, timeout=timeout)
@@ -195,23 +250,102 @@ class HostClient:
                 payload = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         return self.request("POST", path, params=params, body=payload, headers=hdrs or None, timeout=timeout)
 
-    def prewarm(self, count: int = 4, path: str = "/") -> int:
-        """提前建立 TLS 连接，减少开抢首包耗时。返回成功预热条数。"""
-        ok = 0
-        for _ in range(max(1, count)):
-            conn = self._connect()
-            try:
-                conn.request("GET", path, headers={"User-Agent": DEFAULT_UA, "Connection": "keep-alive"})
-                raw = conn.getresponse()
-                raw.read()
-                if raw.will_close:
-                    self._discard(conn)
-                else:
-                    self._release(conn)
-                    ok += 1
-            except Exception:
+    def prewarm(
+        self,
+        count: int = 4,
+        path: str = "/",
+        deadline: float | None = None,
+        max_parallel: int | None = None,
+    ) -> int:
+        """并行建立 TLS 连接，减少开抢首包耗时。返回截止前成功预热条数。
+
+        - `HEAD` 只拿响应头，不拉整页 HTML；
+        - `deadline` 是本机 epoch，到点后不再等待未完成连接，直接关闭；
+        - `max_parallel` 限制同时在跑的连接数，默认等于 `count`。
+        """
+        total = max(0, int(count))
+        if total <= 0:
+            return 0
+        if deadline is not None and time.time() >= deadline:
+            return 0
+
+        parallel = max(1, int(max_parallel or total))
+        workers = min(total, parallel)
+        state = {"next": 0, "ok": 0}
+        state_lock = threading.Lock()
+        cancel = threading.Event()
+        active = set()
+        active_lock = threading.Lock()
+
+        def worker() -> None:
+            while not cancel.is_set():
+                if deadline is not None and time.time() >= deadline:
+                    return
+                with state_lock:
+                    idx = state["next"]
+                    if idx >= total:
+                        return
+                    state["next"] = idx + 1
+
+                try:
+                    conn = self._connect()
+                except Exception:
+                    continue
+                with active_lock:
+                    active.add(conn)
+                keep = False
+                try:
+                    if cancel.is_set():
+                        return
+                    conn.request("HEAD", path, headers={
+                        "User-Agent": DEFAULT_UA,
+                        "Connection": "keep-alive",
+                    })
+                    raw = conn.getresponse()
+                    raw.read()  # HEAD 没有响应体；读一次兼容错误页
+                    expired = (
+                        cancel.is_set()
+                        or (deadline is not None and time.time() >= deadline)
+                    )
+                    if not raw.will_close and not expired:
+                        self._release(conn)
+                        keep = True
+                        with state_lock:
+                            state["ok"] += 1
+                except Exception:
+                    # 预热失败只影响成功计数，不向上抛：开抢路径不能因此中断。
+                    pass
+                finally:
+                    with active_lock:
+                        active.discard(conn)
+                    if not keep:
+                        self._discard(conn)
+
+        threads = [
+            threading.Thread(target=worker, daemon=True, name="prewarm-%d" % i)
+            for i in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            if deadline is None:
+                thread.join()
+                continue
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            thread.join(remain)
+
+        if any(thread.is_alive() for thread in threads):
+            # 到点放弃未完成连接：先让 worker 停止排队，再关闭它们正在用的 socket。
+            cancel.set()
+            with active_lock:
+                in_flight = list(active)
+            for conn in in_flight:
                 self._discard(conn)
-        return ok
+
+        with state_lock:
+            return state["ok"]
 
 
 class TimeSync:
@@ -243,15 +377,24 @@ class TimeSync:
     def age(self) -> float:
         return time.time() - self.synced_at if self.synced_at else 1e9
 
+    def is_fresh(self, max_age: float = SYNC_FRESH_S) -> bool:
+        return self.age() <= max_age
+
     # ---------- 校准 ----------
-    def sync(self, rounds: int = 6) -> float:
+    def sync(self, rounds: int = 6, budget: float | None = None) -> float:
         samples = []
         prev = None
         boundaries = []
+        # 总预算用单调时钟：即使某次探测被网络层卡住，也不会把任务启动拖过 8s。
+        total = SYNC_BUDGET_S if budget is None else max(0.0, float(budget))
+        deadline = time.monotonic() + total
         for _ in range(max(2, rounds)):
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
             t0 = time.time()
             try:
-                resp = self.client.get(self.probe_path, timeout=5)
+                resp = self.client.get(self.probe_path, timeout=min(5.0, remain))
             except Exception:
                 continue
             t1 = time.time()

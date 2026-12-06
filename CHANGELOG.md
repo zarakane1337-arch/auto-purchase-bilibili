@@ -10,6 +10,41 @@
 
 ## [未发布]
 
+### 抢票链路正确性与本地 API 加固（2026-12-06）
+
+#### P0 正确性
+
+- **停止后不再发起新下单**：`stop_flag` 在 worker 拿锁后复查；粗睡、退避、蹲票轮询改为可被停止打断的等待，停止 200ms 内生效
+- **开抢时间统一为服务器 epoch**：前端提交 `target_server_ms`（手动输入加 offset，票档 `saleStart` 原样），旧 `target_ms` 兼容；倒计时/进度与引擎使用同一时基
+- **预热不拖过开抢点**：并行预热、开抢前 100ms 截止，剩余不足 200ms 跳过；立刻开抢模式后台预热，不阻塞首单
+- **一键登录可重复启动/取消**：登录锁与每轮独立停止状态，取消不会把已登录账号还原成半截状态
+- **本地 API 鉴权**：`data/api-token` + `ap_session` Cookie（HttpOnly、SameSite=Strict）、Host/Origin 白名单、POST 必须 `application/json`、静态路径 `commonpath`；`GET /api/health` 匿名且只返回 `ok/version/server_time`
+- **下单参数正确性**：联系人手机号归一化并进入顶层 `tel`；`buyer/list` 单次拉取；`prepare` 无 token 返回可重试失败，不再多发一次下单
+
+#### P1 性能与可靠性
+
+- `fire_seconds` 所有模式可配；`max_seconds` 仅蹲票模式作为总时长；低于下限自动 clamp 并记录 warn
+- `retry_ms` 最小 50ms；场次/票档不一致启动前拒绝；超限购只警告；`deliver=express` 返回“邮寄模式暂未开放”并从 UI 移除
+- HTTP per-request timeout 真正下传到池化 socket 并在归还前恢复；GET 遇到连接级错误安全重试一次，POST 不重试
+- `TimeSync.sync` 总预算 8s，失败保留旧 offset；60 秒内的 offset 启动时复用；等待期间补对时后重算开抢 deadline
+- `single_order=true` 的串行语义与 `single_order=false` 风险写进 README，并有并发回归用例
+
+#### P2 安全与交付
+
+- **支付链接白名单**：`pay_url` 只接受 `https://` + `bilibili.com` 子域，否则回落订单详情页；前端 `safeHref` 二次校验，非法链接只显示文本
+- **版本号单一来源**：`/api/health` 的 `version` 直接读 `core.__version__`
+- **构建门禁**：`build.ps1` 在 staging/编译前跑全量 unittest；stage 后检查关键文件并用随附运行时执行 `server.py --help` 冒烟；`-SkipCompile` 同样执行门禁
+- **日志轮转与脱敏**：`data/app.log` 运行中按 2 MB 轮转为 `app.log.1`；联系人手机号打码；`/api/parse` 响应剥离 `raw`
+- README / GLOSSARY / CHANGELOG / ADR 0005/0006 与架构说明同步
+
+#### 已知限制
+
+- 真实 `pay_url` host 集合未采样；非 `bilibili.com` 域名的支付链接会回落到订单详情页（仍可在订单页支付）
+- 邮寄模式本轮隐藏，直接调 API 传 `deliver=express` 会被拒绝
+- `createV2` 未做真实成单自动化验证；真实接口行为以平台为准
+- 任务结果不持久化；`bili.py` 未拆分；`passport` 死代码保留
+- 日志只做本地轮转，不做加密、远程上传或 ACL 调整
+
 ### 新增
 
 - **单订单多观演人**：一次任务可勾选 1–6 位任务观演人，`buyer_info` 数组化、`count` 自动等于人数，每人 1 张；整单原子（拿齐语义），失败按整单重试

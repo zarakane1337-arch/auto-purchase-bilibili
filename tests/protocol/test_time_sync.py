@@ -90,5 +90,54 @@ class OffsetTest(unittest.TestCase):
         self.assertEqual(sync.rounds, 0)
 
 
+class SyncBudgetTest(unittest.TestCase):
+    def test_slow_probes_return_within_eight_seconds(self):
+        class VirtualClock:
+            def __init__(self) -> None:
+                self.value = 0.0
+
+            def __call__(self) -> float:
+                return self.value
+
+            def advance(self, sec: float) -> None:
+                self.value += sec
+
+        clock = VirtualClock()
+
+        class SlowProbe:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get(self, path, params=None, headers=None, timeout=None):
+                self.calls += 1
+                # 假探针遵守传入的超时：真实 HostClient 也是这个语义。
+                clock.advance(min(5.0, timeout if timeout is not None else 5.0))
+                raise TimeoutError("probe too slow")
+
+        probe = SlowProbe()
+        sync = TimeSync(probe)
+        sync.offset = 9.0
+
+        with mock.patch("core.httpc.time.monotonic", clock):
+            offset = sync.sync(rounds=6)
+
+        self.assertEqual(offset, 9.0, "预算耗尽后必须保留旧 offset")
+        self.assertLessEqual(clock.value, 8.0 + 1e-9, "sync 总预算不得超过 8s")
+        self.assertGreaterEqual(probe.calls, 1)
+
+
+class FreshnessTest(unittest.TestCase):
+    def test_freshness_uses_sixty_second_threshold(self):
+        sync = TimeSync(FakeProbe([]))
+        sync.synced_at = 1000.0
+
+        with mock.patch("core.httpc.time.time", return_value=1030.0):
+            self.assertTrue(sync.is_fresh())
+        with mock.patch("core.httpc.time.time", return_value=1070.0):
+            self.assertFalse(sync.is_fresh())
+        sync.synced_at = 0.0
+        self.assertFalse(sync.is_fresh(), "从未对时过不算新鲜")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,9 +25,13 @@ from .bili import (
     normalize_task_buyers,
     resolve_contact,
 )
-from .util import fmt_time, human_delta, now_ms
+from .httpc import SYNC_FRESH_S
+from .util import fmt_time, human_delta, mask_phone, now_ms
 
 MODES = ("timed", "now", "monitor")
+
+# 等待期间每隔这么久补一次 3 轮对时；offset 变了要立刻重算开抢 deadline。
+RESYNC_INTERVAL_S = 45.0
 
 STATUS_TEXT = {
     "pending": "排队中",
@@ -52,8 +56,12 @@ class SystemClock:
     def now_ms(self) -> int:
         return now_ms()
 
-    def sleep(self, sec: float) -> None:
-        time.sleep(sec)
+    def sleep(self, sec: float, stop_event=None) -> None:
+        # 有停止标志时用 Event.wait 代替 time.sleep：停止能立刻打断粗睡/退避。
+        if stop_event is None:
+            time.sleep(sec)
+        else:
+            stop_event.wait(sec)
 
     def monotonic(self) -> float:
         return time.monotonic()
@@ -75,7 +83,8 @@ class Task:
         self.status = "pending"
         self.detail = ""
         self.created_at = clk.now_ms()
-        self.fire_at = int(cfg.get("target_ms") or 0)
+        # timed 模式的 fire_at 一律是服务器 epoch；now/monitor 保持原来的本机时刻语义。
+        self.fire_at = int(cfg.get("target_server_ms") or cfg.get("target_ms") or 0)
         self.attempts = 0
         self.last_error = ""
         self.order_id = None
@@ -108,13 +117,15 @@ class Task:
 
 
 class Engine:
-    def __init__(self, client, bus, clock=None, id_factory=None):
+    def __init__(self, client, bus, clock=None, id_factory=None, order_lock_factory=None):
         self.client = client
         self.bus = bus
         # 时钟与任务 ID 是引擎唯一的「现在」与「身份」来源：生产默认是系统时钟
         # 与 uuid4，测试注入假实现后等待不真实阻塞、ID 可重复。
         self.clock = clock or DEFAULT_CLOCK
         self.id_factory = id_factory or new_task_id
+        # 下单锁只用于测试里确认「worker 真的卡在锁上」；生产仍用普通 Lock。
+        self.order_lock_factory = order_lock_factory or threading.Lock
         self._tasks: dict[str, Task] = {}
         self._lock = threading.Lock()
 
@@ -142,6 +153,16 @@ class Engine:
             "pay_url": task.pay_url,
         })
 
+    def _server_now_ms(self) -> int:
+        """本机时钟 + 当前对时偏移，得到服务器 epoch 毫秒。
+
+        不调用 TimeSync.server_now()：它直接读 time.time()，在假时钟用例里会
+        绕开注入的时钟接缝。这里用 Engine 自己的 clock，测试与生产语义一致。
+        """
+        ts = getattr(self.client, "ts", None)
+        offset = float(getattr(ts, "offset", 0.0) or 0.0)
+        return int(self.clock.now_ms() + round(offset * 1000))
+
     # ---------- 生命周期 ----------
     def start(self, cfg: dict) -> Task:
         cfg = dict(cfg or {})
@@ -155,6 +176,16 @@ class Engine:
             raise ValueError("请选择场次")
         if not cfg.get("sku_id"):
             raise ValueError("请选择票档")
+        sku_screen_id = cfg.get("sku_screen_id")
+        if sku_screen_id not in (None, "", 0):
+            try:
+                sku_screen_id = int(sku_screen_id)
+            except (TypeError, ValueError):
+                raise ValueError("场次与票档不匹配，请重新选择") from None
+            if sku_screen_id and int(cfg["screen_id"]) != sku_screen_id:
+                raise ValueError("场次与票档不匹配，请重新选择")
+        if str(cfg.get("deliver") or "electronic").strip().lower() == "express":
+            raise ValueError("邮寄模式暂未开放，请选择电子票")
         # 观演人归一化只有一处实现（dict 包 list / 剔非 dict / 回落老字段 /
         # 去重保序 / 上限校验），引擎只负责把结果写回任务配置。
         buyers = normalize_task_buyers(cfg.get("buyers"), cfg.get("buyer"))
@@ -163,19 +194,55 @@ class Engine:
         cfg["count"] = len(buyers)
         cfg.setdefault("concurrency", 2)
         cfg["concurrency"] = max(1, min(5, int(cfg["concurrency"])))
-        cfg.setdefault("retry_ms", 800)
         cfg.setdefault("lead_ms", 1500)
         cfg.setdefault("monitor_ms", 800)
-        cfg.setdefault("max_seconds", {"timed": 300, "now": 120, "monitor": 1800}[mode])
+        cfg.setdefault("max_seconds", 1800)
         cfg.setdefault("fire_seconds", {"timed": 300, "now": 120, "monitor": 60}[mode])
         cfg.setdefault("single_order", True)
 
+        warnings = []
+        raw_retry = int(cfg.get("retry_ms", 800))
+        if raw_retry < 50:
+            warnings.append("retry_ms=%d 低于下限 50ms，已按 50ms 执行" % raw_retry)
+            raw_retry = 50
+        cfg["retry_ms"] = raw_retry
+
+        raw_fire = int(cfg.get("fire_seconds", 60))
+        if raw_fire < 1:
+            warnings.append("fire_seconds=%d 低于下限 1s，已按 1s 执行" % raw_fire)
+            raw_fire = 1
+        cfg["fire_seconds"] = raw_fire
+
+        if mode == "monitor":
+            raw_max = int(cfg.get("max_seconds", 1800))
+            if raw_max < 10:
+                warnings.append("max_seconds=%d 低于下限 10s，已按 10s 执行" % raw_max)
+                raw_max = 10
+            cfg["max_seconds"] = raw_max
+
         if mode == "timed":
-            if not cfg.get("target_ms"):
+            # 新字段优先；旧 target_ms 继续按服务器 epoch 解释，两个字段同时存在时
+            # 以 target_server_ms 为准。归一化后下游只读 target_server_ms。
+            target = cfg.get("target_server_ms")
+            if target is None or target == "":
+                target = cfg.get("target_ms")
+            if target is None or target == "":
                 raise ValueError("定时开抢必须选择开抢时间")
-            if int(cfg["target_ms"]) < self.clock.now_ms() - 60_000:
+            try:
+                target = int(target)
+            except (TypeError, ValueError):
+                raise ValueError("开抢时间格式不正确") from None
+            if target <= 0:
+                raise ValueError("开抢时间格式不正确")
+            cfg["target_server_ms"] = target
+            cfg["target_ms"] = target
+            # 校验用服务器时间；60s 内的过去时间仍允许立即开抢。
+            if target < self._server_now_ms() - 60_000:
                 raise ValueError("开抢时间已经过去了")
         else:
+            # now/monitor 的 fire_at 仍是「本机时刻」，别让调用方顺手带的
+            # target_server_ms 污染 Task.fire_at。
+            cfg.pop("target_server_ms", None)
             cfg["target_ms"] = self.clock.now_ms()
 
         with self._lock:
@@ -184,6 +251,9 @@ class Engine:
                     raise RuntimeError("已有任务在运行中，请先停止")
             task = Task(cfg, self.clock, self.id_factory)
             self._tasks[task.id] = task
+
+        for msg in warnings:
+            self._emit(task, msg, "warn")
 
         task.thread = threading.Thread(target=self._run, args=(task,), daemon=True, name="grab-%s" % task.id)
         task.thread.start()
@@ -216,6 +286,20 @@ class Engine:
                 self._tasks.pop(t.id, None)
 
     # ---------- 主流程 ----------
+    @staticmethod
+    def _startup_sync_rounds(ts) -> int:
+        """offset 新鲜时复用现有结果，只做 1 轮轻校准。
+
+        FakeTimeSync 没有 age()，按「不新鲜」处理，保持启动 6 轮的既有行为。
+        """
+        age = getattr(ts, "age", None)
+        if not callable(age):
+            return 6
+        try:
+            return 1 if age() <= SYNC_FRESH_S else 6
+        except Exception:
+            return 6
+
     def _run(self, task: Task) -> None:
         cfg = task.cfg
         cli = self.client
@@ -226,8 +310,12 @@ class Engine:
             if not cli.is_logged_in():
                 raise RuntimeError("未登录：请先粘贴 Cookie 并验证账号")
 
-            log("正在与 bilibili 服务器对时…")
-            off = cli.ts.sync(rounds=6)
+            rounds = self._startup_sync_rounds(cli.ts)
+            if rounds < 6:
+                log("复用 %ds 内的对时结果，只做 %d 轮校准" % (int(cli.ts.age()), rounds))
+            else:
+                log("正在与 bilibili 服务器对时…")
+            off = cli.ts.sync(rounds=rounds)
             log("对时完成：本机快慢 %+.0f ms，RTT %.0f ms" % (off * 1000, cli.ts.rtt * 1000))
 
             log("拉取项目信息…")
@@ -235,6 +323,9 @@ class Engine:
             sku = cli.find_sku(norm, cfg["sku_id"])
             if sku is None:
                 raise RuntimeError("目标票档不存在，请重新解析链接后选择")
+            sku_screen = int(sku.get("screen_id") or 0)
+            if sku_screen and int(cfg.get("screen_id") or 0) != sku_screen:
+                raise RuntimeError("场次与票档不匹配，请重新选择")
             price = int(sku.get("price") or 0)
             cfg["price"] = price
             log("目标：%s｜场次 %s｜票档 %s｜单价 %.2f 元｜库存 %s" % (
@@ -247,6 +338,10 @@ class Engine:
 
             buyers = cli.resolve_buyers(cfg["project_id"], cfg.get("buyers") or [])
             cfg["buyers"] = buyers
+            limit = int(sku.get("limit") or 0)
+            if limit and len(buyers) > limit:
+                log("警告：观演人数 %d 超过票档限购 %d，下单可能被拒绝（以服务端判定为准）"
+                    % (len(buyers), limit), "warn")
             no_id = [str(i) for i, b in enumerate(buyers, 1) if not b.get("id")]
             if no_id:
                 log("警告：第 %s 位观演人不在账号观演人列表中，下单可能被拒绝" % "、".join(no_id), "warn")
@@ -264,7 +359,7 @@ class Engine:
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from None
             log("联系人：%s %s（请求编码 %s）" % (
-                contact["name"], contact["tel"],
+                contact["name"], mask_phone(contact["tel"]),
                 cli.encode,
             ))
 
@@ -290,31 +385,62 @@ class Engine:
         self._set_status(task, status, detail)
         log(detail, "error" if status == "failed" else "info")
 
+    def _sleep(self, task: Task, seconds: float) -> bool:
+        """可被停止打断的等待；返回 False 表示已经收到停止指令。
+
+        生产时钟把 stop_event 交给 Event.wait，假时钟记录等待并推进虚拟时间。
+        这样粗睡、退避、蹲票轮询都不会让停止按钮等满整个 sleep。
+        """
+        if task.stop_flag.is_set():
+            return False
+        if seconds > 0:
+            self.clock.sleep(seconds, task.stop_flag)
+        return not task.stop_flag.is_set()
+
     # ---------- 三种模式 ----------
     def _run_timed(self, task: Task, ctx: dict, log) -> None:
         cfg = task.cfg
-        target_ms = int(cfg["target_ms"])
-        target_server = target_ms / 1000.0
+        # 内部唯一时间基准是服务器 epoch；等待前才换算成本机 deadline。
+        target_server_ms = int(cfg["target_server_ms"])
+        target_server = target_server_ms / 1000.0
         lead = max(0, int(cfg.get("lead_ms", 1500))) / 1000.0
         fire_local = self.client.ts.to_local(target_server)
         remain = fire_local - self.clock.now()
 
-        log("开抢时间 %s（服务器时间），距今 %s" % (fmt_time(target_ms), human_delta(remain)))
-        self._set_status(task, "waiting", "等待 %s 开抢" % fmt_time(target_ms))
+        log("开抢时间 %s（服务器时间），距今 %s" % (fmt_time(target_server_ms), human_delta(remain)))
+        self._set_status(task, "waiting", "等待 %s 开抢" % fmt_time(target_server_ms))
 
-        # 提前预热
-        prewarm_at = fire_local - lead
-        if self.clock.now() < prewarm_at:
-            if not self._sleep_until(task, prewarm_at, log):
-                return self._finish(task, "stopped", "已手动停止", log)
-        log("预热连接（%d 条）…" % (int(cfg["concurrency"]) * 3))
-        try:
-            n = self.client.show.prewarm(int(cfg["concurrency"]) * 3, path="/platform/detail.html?id=%s" % cfg["project_id"])
-            log("预热完成 %d/%d" % (n, int(cfg["concurrency"]) * 3))
-        except Exception:
-            log("预热失败，继续（不影响开抢）", "warn")
+        # 提前预热：到点才启动，最多并行 concurrency*3 条，开抢前 100ms 截止。
+        if lead <= 0:
+            log("预热跳过：lead_ms=0")
+        else:
+            # _sleep_until 接受服务器 epoch；补对时改了 offset 会按新 deadline 重算。
+            prewarm_server = target_server - lead
+            if self.clock.now() < self.client.ts.to_local(prewarm_server):
+                if not self._sleep_until(task, prewarm_server, log):
+                    return self._finish(task, "stopped", "已手动停止", log)
+            fire_local = self.client.ts.to_local(target_server)
+            remain = fire_local - self.clock.now()
+            if remain < 0.2:
+                log("预热跳过：距开抢不足 200ms", "warn")
+            else:
+                count = int(cfg["concurrency"]) * 3
+                log("预热连接（%d 条，开抢前 100ms 截止）…" % count)
+                try:
+                    done = self.client.show.prewarm(
+                        count,
+                        path="/",
+                        deadline=fire_local - 0.1,
+                        max_parallel=count,
+                    )
+                    if done >= count:
+                        log("预热完成 %d/%d" % (done, count))
+                    else:
+                        log("预热完成 %d/%d（截止前未完成或失败）" % (done, count), "warn")
+                except Exception as exc:
+                    log("预热失败，继续（不影响开抢）：%s" % exc, "warn")
 
-        if not self._sleep_until(task, fire_local, log):
+        if not self._sleep_until(task, target_server, log):
             return self._finish(task, "stopped", "已手动停止", log)
 
         self._set_status(task, "firing", "开抢")
@@ -323,11 +449,30 @@ class Engine:
 
     def _run_now(self, task: Task, ctx: dict, log) -> None:
         cfg = task.cfg
-        log("立刻开抢模式，直接下单")
-        try:
-            self.client.show.prewarm(int(cfg["concurrency"]) * 2, path="/platform/detail.html?id=%s" % cfg["project_id"])
-        except Exception:
-            pass
+        log("立刻开抢模式：先下单，预热在后台进行")
+        count = int(cfg["concurrency"]) * 3
+
+        def background_prewarm() -> None:
+            try:
+                done = self.client.show.prewarm(
+                    count,
+                    path="/",
+                    deadline=self.clock.now() + 2.0,
+                    max_parallel=count,
+                )
+                if done >= count:
+                    log("后台预热完成 %d/%d" % (done, count))
+                else:
+                    log("后台预热完成 %d/%d（未完成或失败）" % (done, count), "warn")
+            except Exception as exc:
+                log("后台预热失败（不影响下单）：%s" % exc, "warn")
+
+        # 守护线程：即使预热卡住，也不会拖住首单或阻止任务收尾。
+        threading.Thread(
+            target=background_prewarm,
+            daemon=True,
+            name="prewarm-%s" % task.id,
+        ).start()
         self._set_status(task, "firing", "立刻开抢")
         self._fire(task, ctx, log)
 
@@ -346,7 +491,7 @@ class Engine:
                 stock, sku = cli.stock_of(pid, sku_id)
             except Exception as exc:
                 log("查询库存失败：%s" % exc, "warn")
-                self.clock.sleep(interval)
+                self._sleep(task, interval)
                 continue
 
             if sku is None:
@@ -355,7 +500,7 @@ class Engine:
 
             if stock is not None and stock <= 0:
                 task.detail = "库存 0，等待回流"
-                self.clock.sleep(interval)
+                self._sleep(task, interval)
                 continue
 
             log("检测到可购（库存 %s），开始下单" % ("未知" if stock is None else stock))
@@ -367,39 +512,53 @@ class Engine:
                 return
             log("本轮未成功，回到蹲票", "warn")
             self._set_status(task, "monitoring", "继续蹲票")
-            self.clock.sleep(interval)
+            self._sleep(task, interval)
 
         if task.stop_flag.is_set():
             return self._finish(task, "stopped", "已手动停止", log)
         return self._finish(task, "failed", "蹲票超时，未抢到", log)
 
     # ---------- 时间等待 ----------
-    def _sleep_until(self, task: Task, target_local: float, log) -> bool:
-        """精确睡到 target_local（本机时钟），返回 False 表示被停止。"""
+    def _sleep_until(self, task: Task, target_server: float, log) -> bool:
+        """精确睡到服务器 epoch 目标，返回 False 表示被停止。
+
+        每一轮都用当前 offset 把目标换算成本机时刻：等待中途补对时改变
+        offset 时，deadline 会跟着重算，而不是沿用启动时的旧值。
+        """
         cli = self.client
         clock = self.clock
         last_sync = clock.now()
         while not task.stop_flag.is_set():
-            remain = target_local - clock.now()
-            if remain <= 0:
+            now = clock.now()
+            target_local = cli.ts.to_local(target_server)
+            if now >= target_local:
                 return True
-            if remain > 20:
-                clock.sleep(min(remain - 5, 8))
-            elif remain > 1.0:
-                clock.sleep(remain - 0.6)
-            elif remain > 0.12:
-                clock.sleep(0.01)
-            else:
-                # 最后一程自旋，避免 sleep 精度不足
-                while not task.stop_flag.is_set() and clock.now() < target_local:
-                    pass
-                return not task.stop_flag.is_set()
-            if clock.now() - last_sync > 45:
+            # 补对时检查点之前不要一觉睡过头：offset 变了要立刻按新 deadline 走。
+            resync_at = last_sync + RESYNC_INTERVAL_S
+            if now >= resync_at:
                 try:
                     cli.ts.sync(rounds=3)
                 except Exception:
                     pass
                 last_sync = clock.now()
+                continue
+            wake_local = min(target_local, resync_at)
+            remain = wake_local - now
+            if remain > 20:
+                if not self._sleep(task, min(remain - 5, 8)):
+                    return False
+            elif remain > 1.0:
+                if not self._sleep(task, remain - 0.6):
+                    return False
+            elif remain > 0.12:
+                if not self._sleep(task, 0.01):
+                    return False
+            else:
+                # 最后一程自旋；只旋到最近一个检查点，别跳过补对时。
+                while not task.stop_flag.is_set() and clock.now() < wake_local:
+                    pass
+                if task.stop_flag.is_set():
+                    return False
         return False
 
     # ---------- 下单 ----------
@@ -434,7 +593,7 @@ class Engine:
             counters["backoff"] = counters.get("backoff", 0) + 1
             return min(10.0, 1.0 * (2 ** min(counters["backoff"] - 1, 4)))
         lock = threading.Lock()
-        order_lock = threading.Lock()
+        order_lock = self.order_lock_factory()
 
         # 开抢前把实际会提交的人数与观演人打出来，接口再报「缺联系人」就能直接对照。
         log("下单参数：count=%d 观演人=%s" % (
@@ -451,7 +610,14 @@ class Engine:
                 if single:
                     order_lock.acquire()
                 try:
-                    blocked = winner.is_set() or fatal.is_set()
+                    # 拿到锁后必须复查：等锁期间可能已经停止，或本轮 deadline 已过。
+                    # 只检查 winner/fatal 会让排队 worker 在 stop 之后再发一单。
+                    blocked = (
+                        winner.is_set()
+                        or fatal.is_set()
+                        or task.stop_flag.is_set()
+                        or self.clock.now() > deadline
+                    )
                     res = None
                     if not blocked:
                         try:
@@ -494,7 +660,10 @@ class Engine:
                     nf = counters["fail"]
                 if nf <= 3 or nf % 20 == 0:
                     log("第 %d 次未成功：%s（%s）" % (nf, task.last_error, res.category), "warn")
-                self.clock.sleep(backoff(res.category))
+                if self.clock.now() > deadline:
+                    return
+                if not self._sleep(task, backoff(res.category)):
+                    return
 
         def worker(idx: int) -> None:
             # worker 里任何未捕获异常都会让线程悄悄死掉、任务像卡住一样空转到超时，

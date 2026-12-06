@@ -52,6 +52,28 @@ if (-not $hit) { throw 'cannot read __version__ from ' + $initPy + ' (expect: __
 $Version = $hit.Matches[0].Groups[1].Value
 Write-Step "app version: $Version"
 
+# ---------------------------------------------------------------- 1.5 tests
+# 发布门禁：任何测试失败都不允许继续 staging/编译。
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if ($pyCmd) {
+    $PythonExe = $pyCmd.Source
+    $PythonArgs = @()
+} else {
+    $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+    if (-not $pyCmd) {
+        throw 'python not found in PATH (Python 3.10+ is required to run tests)'
+    }
+    $PythonExe = $pyCmd.Source
+    $PythonArgs = @('-3')
+}
+Write-Step 'running unit tests (release gate)'
+$TestsDir = Join-Path $Root 'tests'
+& $PythonExe @PythonArgs -m unittest discover -s $TestsDir -t $Root
+if ($LASTEXITCODE -ne 0) {
+    throw "unit tests failed (exit $LASTEXITCODE); build aborted before staging/compile"
+}
+Write-Step 'unit tests passed'
+
 # ---------------------------------------------------------------- 2. compiler
 $iscc = Find-Iscc
 if (-not $iscc) {
@@ -138,6 +160,29 @@ $leak = Get-ChildItem -Path $Stage -Recurse -Directory |
     Where-Object { $_.Name -in @('data', '__pycache__', '.git') }
 if ($leak) { throw "stage contains forbidden directory: $($leak.FullName -join ', ')" }
 Write-Step "staged: $((Get-ChildItem $Stage -Recurse -File).Count) files"
+
+# ---------------------------------------------------------------- 4.5 smoke
+# 用随附运行时导入 server.py（--help 只解析参数，不启动服务）。
+# 先检查关键目录/文件，确保缺 core/ 或 web/ 时在编译前就失败。
+$required = @(
+    'app\server.py',
+    'app\core\__init__.py',
+    'app\web\index.html',
+    'app\web\app.js',
+    'app\web\style.css',
+    'runtime\python.exe'
+)
+foreach ($rel in $required) {
+    if (-not (Test-Path (Join-Path $Stage $rel))) {
+        throw "stage smoke failed: missing $rel"
+    }
+}
+Write-Step 'stage smoke: required files present'
+$smokeOut = & (Join-Path $Stage 'runtime\python.exe') (Join-Path $Stage 'app\server.py') --help 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "stage smoke failed: server.py --help exited $LASTEXITCODE`n$smokeOut"
+}
+Write-Step 'stage smoke passed: server.py --help'
 
 # ---------------------------------------------------------------- 5. compile
 if ($SkipCompile) {

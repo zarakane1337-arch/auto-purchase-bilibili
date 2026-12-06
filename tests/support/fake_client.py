@@ -96,13 +96,30 @@ class FakeTimeSync:
 
 
 class FakeShow:
-    """show 站点的假 HostClient：只实现引擎会用到的 prewarm。"""
+    """show 站点的假 HostClient：只实现引擎会用到的 prewarm。
+
+    测试可以通过 `prewarm_hook` 模拟慢预热，或用 `prewarm_gate` 把预热卡住，
+    再用 `prewarm_started` 做事件握手，断言首单没有等待预热。
+    """
 
     def __init__(self, owner: "FakeClient") -> None:
         self._owner = owner
+        self.prewarm_started = threading.Event()
+        self.prewarm_gate: threading.Event | None = None
+        self.prewarm_hook = None
 
-    def prewarm(self, count: int = 4, path: str = "/") -> int:
-        self._owner._record("show.prewarm", (count,), {"path": path})
+    def prewarm(self, count: int = 4, path: str = "/", deadline=None,
+                max_parallel=None) -> int:
+        self._owner._record("show.prewarm", (count,), {
+            "path": path,
+            "deadline": deadline,
+            "max_parallel": max_parallel,
+        })
+        self.prewarm_started.set()
+        if self.prewarm_hook is not None:
+            return self.prewarm_hook(count, path, deadline, max_parallel)
+        if self.prewarm_gate is not None:
+            self.prewarm_gate.wait(5.0)
         return max(1, int(count))
 
 
@@ -130,6 +147,7 @@ class FakeClient:
         offset: float = 0.0,
         rtt: float = 0.012,
         order_gate: threading.Event | None = None,
+        clock=None,
     ) -> None:
         self.logged_in = logged_in
         self.project = project if project is not None else {"name": "假项目", "skus": []}
@@ -150,6 +168,8 @@ class FakeClient:
         self.pay_script = list(pay_script or [{"errno": 0, "data": {}}])
         self.stock_script = list(stock_script or [(10, self.sku)])
         self.order_gate = order_gate
+        # 传 FakeClock 时 Call.at 记录虚拟时刻；不传仍用真实 epoch 秒。
+        self.clock = clock
         self.ts = FakeTimeSync(offset=offset, rtt=rtt)
         self.show = FakeShow(self)
 
@@ -159,8 +179,9 @@ class FakeClient:
 
     # ---------- 记录 ----------
     def _record(self, name: str, args: tuple, kwargs: dict) -> None:
+        at = self.clock.now() if self.clock is not None else time.time()
         with self._lock:
-            self.calls.append(Call(name, args, kwargs, time.time()))
+            self.calls.append(Call(name, args, kwargs, at))
 
     def calls_to(self, name: str) -> list:
         with self._lock:

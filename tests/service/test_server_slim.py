@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import json
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -233,6 +234,37 @@ class NoLocalNormalizationTest(unittest.TestCase):
                  and (getattr(node.func, "id", None) == "normalize_task_buyers"
                       or getattr(node.func, "attr", None) == "normalize_task_buyers")]
         self.assertEqual(len(calls), 1)
+
+
+class ParsePayloadSlimTest(unittest.TestCase):
+    """SPEC-011：/api/parse 的响应边界剥离 raw，内部结构不变。"""
+
+    class FakeClient:
+        def project_normalized(self, project_id):
+            return {
+                "project_id": project_id,
+                "name": "项目",
+                "screens": [{
+                    "id": 11,
+                    "name": "场次",
+                    "raw": {"secret": "screen"},
+                    "tickets": [{"id": 22, "desc": "票档", "raw": {"secret": "sku"}}],
+                }],
+                "skus": [{"id": 22, "desc": "票档", "raw": {"secret": "sku"}}],
+            }
+
+    def test_api_parse_strips_raw_recursively(self):
+        handler = RecordingHandler({"url": "1007085"})
+        with mock.patch.object(SERVER, "CLIENT", self.FakeClient()):
+            SERVER.api_parse(handler, None, {})
+
+        status, body = handler.responses[-1]
+        self.assertEqual(status, 200)
+        self.assertNotIn('"raw"', json.dumps(body, ensure_ascii=False))
+        project = body["project"]
+        self.assertEqual(project["screens"][0]["id"], 11)
+        self.assertEqual(project["screens"][0]["tickets"][0]["id"], 22)
+        self.assertEqual(project["skus"][0]["desc"], "票档")
 
 
 class DeadBusParameterTest(unittest.TestCase):

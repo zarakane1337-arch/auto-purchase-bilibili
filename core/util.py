@@ -109,6 +109,15 @@ def mask_id(text: str) -> str:
     return s[:3] + "*" * (len(s) - 6) + s[-3:]
 
 
+def mask_phone(text: str) -> str:
+    """手机号日志脱敏：13800138000 -> 138****8000。"""
+    s = str(text or "")
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if len(digits) < 7:
+        return mask_id(s)
+    return digits[:3] + "****" + digits[-4:]
+
+
 class EventBus:
     """进程内事件总线：任务日志 / 状态推送，供 SSE 消费。"""
 

@@ -60,7 +60,8 @@ class BrowserLogin:
         self.client = client
         self.bus = bus
         self.profile_dir = profile_dir
-        self._lock = threading.Lock()
+        # start() 会在持锁时调用 status()；用 RLock 避免同一线程二次加锁死锁。
+        self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -85,7 +86,9 @@ class BrowserLogin:
 
     def start(self) -> dict:
         with self._lock:
-            if self._thread and self._thread.is_alive():
+            running = bool(self._thread and self._thread.is_alive())
+            # 正在跑且没被取消：重复启动直接返回当前状态，不再开第二条登录线程。
+            if running and not self._stop.is_set():
                 return self.status()
             browser = find_browser()
             if not browser:
@@ -95,18 +98,24 @@ class BrowserLogin:
             self.message = "正在启动浏览器…"
             self.user = {}
             self.port = 0
-            self._stop.clear()
-            self._thread = threading.Thread(target=self._run, name="browser-login", daemon=True)
+            # 每轮独立 stop：取消后旧线程即使还没退完，也不会被新 start 的 clear
+            # 复活，更不能回写新任务的状态。
+            self._stop = threading.Event()
+            self._thread = threading.Thread(
+                target=self._run, args=(self._stop,),
+                name="browser-login", daemon=True,
+            )
             self._thread.start()
         self._log("info", "已启动浏览器，请在弹出的窗口里登录 B 站（扫码或账号密码都行）")
         return self.status()
 
     def cancel(self) -> dict:
-        self._stop.set()
-        self._kill_browser()
         with self._lock:
+            stop = self._stop
+            stop.set()
             self.state = "idle"
             self.message = "已取消"
+        self._kill_browser(stop)
         return self.status()
 
     # ---------- 内部 ----------
@@ -115,9 +124,30 @@ class BrowserLogin:
         if self.bus:
             self.bus.publish({"type": "log", "level": level, "msg": msg, "ts": now_ms()})
 
-    def _kill_browser(self) -> None:
-        proc = self._proc
-        self._proc = None
+    def _set_state(self, stop, state: str, message: str, *, user=None, port=None) -> bool:
+        """只允许当前这轮写状态；已取消时除 idle 外一律不覆盖。"""
+        with self._lock:
+            if self._stop is not stop:
+                return False
+            if stop.is_set() and state != "idle":
+                return False
+            self.state = state
+            self.message = message
+            if user is not None:
+                self.user = user
+            if port is not None:
+                self.port = port
+            return True
+
+    def _set_proc(self, stop, proc) -> bool:
+        with self._lock:
+            if self._stop is not stop or stop.is_set():
+                return False
+            self._proc = proc
+            return True
+
+    @staticmethod
+    def _terminate(proc) -> None:
         if not proc:
             return
         try:
@@ -131,10 +161,20 @@ class BrowserLogin:
         except Exception:
             pass
 
-    def _read_port(self, deadline: float) -> int:
+    def _kill_browser(self, stop=None) -> None:
+        with self._lock:
+            # 旧线程收尾时不能误杀新一轮启动的浏览器。
+            if stop is not None and self._stop is not stop:
+                return
+            proc = self._proc
+            self._proc = None
+        self._terminate(proc)
+
+    def _read_port(self, deadline: float, stop=None) -> int:
+        stop = stop or self._stop
         port_file = os.path.join(self.profile_dir, "DevToolsActivePort")
         while time.time() < deadline:
-            if self._stop.is_set():
+            if stop.is_set():
                 raise RuntimeError("已取消")
             try:
                 with open(port_file, "r", encoding="utf-8") as fh:
@@ -146,10 +186,11 @@ class BrowserLogin:
             time.sleep(0.2)
         raise RuntimeError("浏览器没有开放调试端口（可能被安全软件拦住了）")
 
-    def _pick_target(self, port: int, deadline: float) -> str:
+    def _pick_target(self, port: int, deadline: float, stop=None) -> str:
+        stop = stop or self._stop
         url = "http://127.0.0.1:%d/json/list" % port
         while time.time() < deadline:
-            if self._stop.is_set():
+            if stop.is_set():
                 raise RuntimeError("已取消")
             try:
                 with urllib.request.urlopen(url, timeout=3) as resp:
@@ -178,17 +219,18 @@ class BrowserLogin:
                 out[name] = ck["value"]
         return out
 
-    def _run(self) -> None:
+    def _run(self, stop=None) -> None:
+        stop = stop or self._stop
         try:
-            self._launch()
+            self._launch(stop)
         except Exception as exc:
-            with self._lock:
-                self.state = "error"
-                self.message = str(exc)
-            self._log("error", "打开浏览器失败：%s" % exc)
-            self._kill_browser()
+            # 取消会以「已取消」异常结束本轮；此时必须保持 idle，不能写回 error。
+            if not stop.is_set() and self._set_state(stop, "error", str(exc)):
+                self._log("error", "打开浏览器失败：%s" % exc)
+            self._kill_browser(stop)
 
-    def _launch(self) -> None:
+    def _launch(self, stop=None) -> None:
+        stop = stop or self._stop
         os.makedirs(self.profile_dir, exist_ok=True)
         port_file = os.path.join(self.profile_dir, "DevToolsActivePort")
         try:
@@ -206,19 +248,24 @@ class BrowserLogin:
             "--new-window",
             LOGIN_URL,
         ]
-        self._proc = subprocess.Popen(
+        if stop.is_set():
+            return
+        proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
+        if not self._set_proc(stop, proc):
+            # 本轮已被取消且新一轮已接管：只清理自己拉起的进程。
+            self._terminate(proc)
+            return
 
-        port = self._read_port(time.time() + 30)
-        with self._lock:
-            self.port = port
-            self.state = "waiting"
-            self.message = "浏览器已打开，等你登录…"
+        port = self._read_port(time.time() + 30, stop)
+        if not self._set_state(stop, "waiting", "浏览器已打开，等你登录…", port=port):
+            self._kill_browser(stop)
+            return
         self._log("info", "浏览器调试端口 %d 就绪，等待登录" % port)
 
-        ws_url = self._pick_target(port, time.time() + 20)
+        ws_url = self._pick_target(port, time.time() + 20, stop)
         ws = WebSocket(ws_url, timeout=10)
         try:
             try:
@@ -229,12 +276,12 @@ class BrowserLogin:
             deadline = time.time() + 600  # 最多等 10 分钟
             last = {}
             while time.time() < deadline:
-                if self._stop.is_set():
+                if stop.is_set():
                     raise RuntimeError("已取消")
-                if self._proc and self._proc.poll() is not None:
-                    with self._lock:
-                        self.state = "error"
-                        self.message = "浏览器窗口被关闭了"
+                with self._lock:
+                    proc = self._proc if self._stop is stop else None
+                if proc and proc.poll() is not None:
+                    self._set_state(stop, "error", "浏览器窗口被关闭了")
                     return
                 try:
                     cookies = self._collect(ws)
@@ -243,25 +290,30 @@ class BrowserLogin:
                     continue
                 last = cookies or last
                 if cookies.get("SESSDATA") and cookies.get("bili_jct"):
-                    self._finish(cookies)
+                    self._finish(cookies, stop)
                     return
                 time.sleep(1.0)
 
-            with self._lock:
-                self.state = "error"
-                self.message = "等待登录超时，请重新点击"
+            self._set_state(stop, "error", "等待登录超时，请重新点击")
         finally:
             try:
                 ws.close()
             except Exception:
                 pass
-            self._kill_browser()
+            self._kill_browser(stop)
 
-    def _finish(self, cookies: dict) -> None:
+    def _finish(self, cookies: dict, stop=None) -> None:
+        stop = stop or self._stop
+        if stop.is_set():
+            return
         header = "; ".join("%s=%s" % (k, v) for k, v in cookies.items())
         with self._lock:
+            if self._stop is not stop or stop.is_set():
+                return
             self.message = "已抓到 Cookie，正在校验账号…"
         old = dict(self.client.cookies() or {})
+        if stop.is_set():
+            return
         try:
             self.client.set_cookie_string(header)
             user = self.client.nav()
@@ -274,14 +326,14 @@ class BrowserLogin:
                     self.client.logout()
             except Exception:
                 pass
-            with self._lock:
-                self.state = "error"
-                self.message = "抓到 Cookie 但校验失败：%s" % exc
-            self._log("error", "浏览器登录失败：%s" % exc)
+            if self._set_state(stop, "error", "抓到 Cookie 但校验失败：%s" % exc):
+                self._log("error", "浏览器登录失败：%s" % exc)
             return
-        with self._lock:
-            self.state = "logged_in"
-            self.user = user or {}
-            self.message = "登录成功：%s" % ((user or {}).get("uname") or "")
-        self._log("info", "已通过浏览器自动登录：%s（UID %s）"
-                  % ((user or {}).get("uname") or "-", (user or {}).get("mid") or "-"))
+        user = user or {}
+        if self._set_state(
+            stop, "logged_in",
+            "登录成功：%s" % (user.get("uname") or ""),
+            user=user,
+        ):
+            self._log("info", "已通过浏览器自动登录：%s（UID %s）"
+                      % (user.get("uname") or "-", user.get("mid") or "-"))

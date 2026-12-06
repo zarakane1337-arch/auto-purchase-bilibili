@@ -184,9 +184,16 @@ class ResolveContactTest(unittest.TestCase):
         self.assertIn("（需要 11 位手机号）", str(ctx.exception))
         self.assertIn("空", str(ctx.exception))
 
-    def test_separators_in_phone_are_tolerated_and_kept_verbatim(self):
+    def test_separators_in_phone_are_normalized(self):
         out = resolve_contact({}, [{"name": "张三", "tel": "138-0013 8000"}])
-        self.assertEqual(out["tel"], "138-0013 8000")
+        self.assertEqual(out["tel"], "13800138000")
+
+    def test_address_phone_is_normalized_before_return(self):
+        out = resolve_contact(
+            {"addr_name": "收件人", "addr_tel": "138-0013-8000"},
+            [make_buyer(11)],
+        )
+        self.assertEqual((out["name"], out["tel"]), ("收件人", "13800138000"))
 
 
 class DeliverInfoUsesResolveContactTest(unittest.TestCase):

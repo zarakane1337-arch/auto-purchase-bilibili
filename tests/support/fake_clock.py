@@ -40,7 +40,9 @@ class FakeClock:
     def now_ms(self) -> int:
         return int(self.now() * 1000)
 
-    def sleep(self, sec: float) -> None:
+    def sleep(self, sec: float, stop_event=None) -> None:
+        # 假时钟不真实阻塞；stop_event 只为与生产时钟的签名保持一致。
+        # 需要验证“停止打断真实等待”的用例使用 SystemClock。
         sec = float(sec)
         with self._lock:
             self.sleeps.append(sec)

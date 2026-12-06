@@ -94,13 +94,12 @@
         <label>票种
           <select id="deliver">
             <option value="electronic">电子票</option>
-            <option value="express">纸质票（邮寄）</option>
           </select>
         </label>
         <label>联系人姓名<input id="contact-name" autocomplete="off" placeholder="下单必填"></label>
         <label>联系人手机号<input id="contact-tel" autocomplete="off" placeholder="下单必填，建议真实号码"></label>
       </div>
-      <p class="hint">联系人用于下单联系人信息（电子票也要）；邮寄时兼作收货人，空则回落第一位观演人。</p>
+      <p class="hint">联系人用于下单联系人信息（电子票也要）。邮寄模式暂未开放。</p>
       <p class="hint" id="buyer-limit-hint"></p>
     </section>
 
@@ -123,7 +122,7 @@
           <button class="btn tiny" data-plus="1800">+30 分</button>
           <button class="btn tiny" data-plus="3600">+1 时</button>
         </div>
-        <p class="hint" id="target-hint">到点前会自动对时并预热连接，倒数结束后并发下单。</p>
+        <p class="hint" id="target-hint">按本机时间输入；提交时自动换算成服务器 epoch。到点前会刷新对时并预热连接。</p>
       </div>
 
       <div class="pane hidden" data-pane="now">
@@ -136,11 +135,13 @@
 
       <div class="grid2 opts">
         <label>并发线程<input type="number" id="opt-concurrency" min="1" max="5" value="2"></label>
-        <label>重试间隔 ms<input type="number" id="opt-retry" min="0" max="2000" step="10" value="120"></label>
+        <label>重试间隔 ms<input type="number" id="opt-retry" min="50" max="2000" step="10" value="120"></label>
         <label>预热提前 ms<input type="number" id="opt-lead" min="0" max="10000" step="100" value="1500"></label>
-        <label>最长抢票 秒<input type="number" id="opt-max" min="10" max="3600" step="10" value="300"></label>
-        <label class="span2 monitor-only hidden">蹲票轮询 ms<input type="number" id="opt-monitor" min="200" max="5000" step="100" value="800"></label>
+        <label>开抢阶段最长 秒<input type="number" id="opt-fire" min="1" max="3600" step="10" value="300"></label>
+        <label class="monitor-only hidden">蹲票总时长 秒<input type="number" id="opt-max" min="10" max="3600" step="10" value="1800"></label>
+        <label class="monitor-only hidden">蹲票轮询 ms<input type="number" id="opt-monitor" min="200" max="5000" step="100" value="800"></label>
       </div>
+      <p class="hint">单订单锁开启时，下单请求串行提交；并发线程只影响 worker 数量和排队，不会并行 createV2。</p>
     </section>
 
   </div>

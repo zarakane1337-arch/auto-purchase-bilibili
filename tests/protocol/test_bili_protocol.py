@@ -13,6 +13,7 @@ import time
 import unittest
 
 from core.bili import (
+    BiliError,
     BiliClient,
     build_deliver_info,
     classify_error,
@@ -195,6 +196,47 @@ class BuyerListTest(StubbedClientCase):
         self.assertEqual([b["tel"] for b in out], ["13900000007", "13900000008"])
         self.assertEqual([b["personal_id"] for b in out],
                          ["110101199001010033", "110101199001010044"])
+
+
+class ResolveBuyersTest(StubbedClientCase):
+    """多位观演人只查一次 buyer/list；查询失败要原样上抛。"""
+
+    def test_three_buyers_share_a_single_buyer_list_request(self):
+        self.server.route(BUYER_LIST, {"errno": 0, "data": {"list": [
+            {"id": 7, "name": "王五", "tel": "13900000007",
+             "personal_id": "110101199001010033", "id_type": 0},
+            {"id": 8, "name": "赵六", "tel": "13900000008",
+             "personal_id": "110101199001010044", "id_type": 0},
+            {"id": 9, "name": "钱七", "tel": "13900000009",
+             "personal_id": "110101199001010055", "id_type": 0},
+        ]}})
+
+        out = self.client.resolve_buyers(100, [{"id": 7}, {"id": 8}, {"id": 9}])
+
+        self.assertEqual(len(self.server.requests_for(BUYER_LIST)), 1)
+        self.assertEqual([b["id"] for b in out], [7, 8, 9])
+        self.assertEqual([b["name"] for b in out], ["王五", "赵六", "钱七"])
+        self.assertEqual([b["tel"] for b in out],
+                         ["13900000007", "13900000008", "13900000009"])
+
+    def test_buyer_list_auth_error_is_not_swallowed(self):
+        self.server.route(BUYER_LIST, {"errno": -101, "msg": "请先登录"})
+
+        with self.assertRaises(BiliError) as ctx:
+            self.client.resolve_buyers(100, [{"id": 7}])
+
+        self.assertEqual(ctx.exception.code, -101)
+        self.assertEqual(ctx.exception.category, "auth")
+        self.assertIn("请先登录", ctx.exception.msg)
+        self.assertEqual(len(self.server.requests_for(BUYER_LIST)), 1)
+
+    def test_missing_identity_for_one_buyer_still_reports_its_index(self):
+        self.server.route(BUYER_LIST, {"errno": 0, "data": {"list": []}})
+
+        with self.assertRaises(BiliError) as ctx:
+            self.client.resolve_buyers(100, [{"name": "", "personal_id": ""}])
+
+        self.assertIn("第 1 位观演人实名信息不完整", ctx.exception.msg)
 
 
 class EncodeBranchTest(StubbedClientCase):

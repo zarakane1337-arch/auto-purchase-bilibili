@@ -5,8 +5,12 @@
 ## Language
 
 **观演人库 (Buyer Registry)**:
-会员购账号下已实名的观演人集合,通过 `/api/ticket/buyer/list` 读取,身份证由接口打码返回。
+会员购账号下已实名的观演人集合,通过 `/api/ticket/buyer/list` 读取;接口以 `nomask=1` 返回完整证件号,只在页面展示与本地下单时使用。
 _Avoid_: 买家池, 购买人列表, 观演人列表
+
+**观演人身份证 (nomask=1)**:
+`buyer/list` 实际固定带 `channel=3&nomask=1`,服务端返回完整 18 位身份证号与 11 位手机号;这些值只在本机内存与下单请求里使用,页面展示 `personal_id_masked`,`data/state.json` 的任务小队只存观演人 ID。
+_Avoid_: 打码接口, 脱敏身份证
 
 **任务观演人 (Task Buyers)**:
 挂在一次抢购任务上的观演人集合,有序,每个观演人对应一张票。
@@ -31,6 +35,20 @@ _Avoid_: 订单, job, 任务单
 **开抢轮次 (Round)**:
 一段连续尝试下单的时间窗口;蹲票模式在两轮之间回到库存轮询,单轮未中不结束任务。
 _Avoid_: 重试, 波次
+
+## 时间与 API
+
+**target_server_ms**:
+前端提交给引擎的开抢目标,服务器 epoch 毫秒。手动输入 = 本机时间 + `offsetMs`;票档自动填入的 `saleStart` 原样提交。旧 `target_ms` 仍按服务器 epoch 兼容,两者并存时以 `target_server_ms` 为准。
+_Avoid_: 本机时间戳, 本地 deadline
+
+**fire_seconds / max_seconds**:
+`fire_seconds` 是开始下单后的最大尝试窗口(所有模式,默认 300/120/60 秒);`max_seconds` 只用于蹲票模式的总时长(默认 1800 秒)。定时与立刻模式不使用 `max_seconds`。
+_Avoid_: 总超时, 抢票时长
+
+**API token (ap_session)**:
+`data/api-token` 里的本地秘密;首次打开页面时服务端把它下发为 `ap_session` Cookie(HttpOnly、SameSite=Strict)。除 `GET /api/health` 外,所有 `/api/*` 都要求该 Cookie。
+_Avoid_: 密码, 登录 token
 
 ## 可测试性
 
