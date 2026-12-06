@@ -86,6 +86,24 @@ target_server_ms  ──►  Engine
 - 不提供无鉴权开关；脚本读取 `data/api-token` 后带 `Cookie: ap_session=...`。
 - `GET /api/health` 保持匿名是为了探活；账号信息改由带 Cookie 的 `/api/session` 返回。
 
+调用示例（Windows PowerShell；`data/api-token` 是本机秘密，不要打印完整值）：
+
+```powershell
+$token = (Get-Content data/api-token -Raw).Trim()
+
+# GET
+Invoke-RestMethod -Uri http://127.0.0.1:8765/api/session `
+  -Headers @{ Cookie = "ap_session=$token" }
+
+# POST（必须是 application/json，否则 415；缺/错 Cookie 返回 403）
+Invoke-RestMethod -Uri http://127.0.0.1:8765/api/task/stop -Method Post `
+  -ContentType 'application/json' -Body '{"id":"任务ID"}' `
+  -Headers @{ Cookie = "ap_session=$token" }
+
+# curl.exe 等价写法
+curl.exe -H "Cookie: ap_session=$token" http://127.0.0.1:8765/api/session
+```
+
 ### 2.3 关键路径：预热、取消、单订单
 
 ```
