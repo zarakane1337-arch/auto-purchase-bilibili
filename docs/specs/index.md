@@ -44,7 +44,7 @@
 | FR-12 | SPEC-001 | single_order 串行文档与回归 |
 | FR-13 | SPEC-009 | pay_url 白名单与前端渲染 |
 | FR-14 | SPEC-010 | health 版本、静态路径回归 |
-| FR-15 | SPEC-010 | 构建前测试、stage 冒烟 |
+| FR-15 | SPEC-010 | 构建前测试、stage 冒烟、便携 zip 产出（ISCC 项已作废，见 ADR 0007） |
 | FR-16 | SPEC-011 | 日志轮转/脱敏、parse raw 收敛 |
 | FR-17 | SPEC-012 | README/GLOSSARY/CHANGELOG/ADR |
 

@@ -82,6 +82,14 @@ owner: unassigned
 - AC-7：只使用 PowerShell 与标准库 unittest。
 - 最终全量 unittest → 222 passed。
 
+## 后续变更（2026-12-06）：安装包 → 便携 zip
+
+- 分发形态由 Inno Setup 安装包改为便携 zip（[ADR 0007](../adr/0007-portable-zip-distribution.md)）。
+- AC-3 的「在 ISCC 之前退出」等价改为「在打 zip 之前退出」；AC-6 的 `dist\auto-purchase-setup-<version>.exe` 作废，改为 `dist\auto-purchase-<version>.zip`。
+- stage 布局扁平化（`app\` 层取消），`_pth` 追加 `..`；冒烟后须清掉 `data\` 与 `__pycache__\` 再打包。
+- `tests/service/test_build_gate.py` 新增断言：`build.ps1` 不得再出现 `ISCC` / `Inno Setup` / `winget` / `.iss` / `.isl`。
+- 本票其余结论（版本号单一来源、静态路径 `commonpath` 回归、`-SkipCompile` 在门禁之后返回）继续有效。
+
 ## 未决问题
 
 - 无阻断问题。AC-4 通过“stage 关键文件清单 + 随附运行时 --help”双重检查实现；实际构建每次都会重新 staging，因此用 staged 副本模拟缺文件。

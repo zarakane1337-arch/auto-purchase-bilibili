@@ -17,7 +17,7 @@ server.py  ThreadingHTTPServer + 手写路由 + 全局单例
    ├── BrowserLogin (core/browser_login.py) ── WebSocket/CDP (core/ws.py)
    ├── Store (core/store.py) ── data/state.json
    └── EventBus (core/util.py) ── SSE 日志/状态
-build.ps1 + packaging/auto-purchase.iss + Python 3.14 embeddable
+build.ps1 + Python 3.14 embeddable  →  dist\auto-purchase-<version>.zip
 tests/ 假客户端、假时钟、假 HTTP 服务端 + unittest
 ```
 
@@ -30,7 +30,7 @@ tests/ 假客户端、假时钟、假 HTTP 服务端 + unittest
 | 传输 | `core/httpc.py` | keep-alive 连接池、预热、基于 `Date` 头的服务器时间校准 |
 | 登录 | `core/browser_login.py`、`core/ws.py` | 拉起 Chrome/Edge，通过 CDP 抓 Cookie |
 | 基础设施 | `core/store.py`、`core/util.py` | JSON 原子持久化、事件总线、时间格式化/脱敏 |
-| 分发 | `build.ps1`、`packaging/` | 随附 Python 运行时、Inno Setup 安装包 |
+| 分发 | `build.ps1`、`runtime\` | 随附 Python 运行时、便携 zip（解压即用，不安装） |
 
 ### 关键事实
 
@@ -187,9 +187,11 @@ monitor:
 ### 3.7 `build.ps1`
 
 - 在 staging 前运行全量 unittest；失败终止。
-- staging 后用 `build/stage/runtime/python.exe` 跑 `server.py --help` 或 `import server` 冒烟。
-- `-SkipCompile` 仍执行测试和冒烟。
-- 输出测试/冒烟结果。
+- staging 为**扁平便携布局**：`run.bat`、`server.py`、`core\`、`web\`、`docs\`、`LICENSE.txt`、`runtime\` 同在实例根，`_pth` 追加 `..` 指回实例根。
+- staging 后用 `build/stage/runtime/python.exe` 跑 `server.py --help` 冒烟；随后清掉冒烟产生的 `data\` 与 `__pycache__\`，再做一次禁止目录检查。
+- 用 `ZipFile.CreateFromDirectory` 产出 `dist/auto-purchase-<版本>.zip`（zip 内含 `auto-purchase-<版本>\` 一层目录）。
+- `-SkipCompile`（别名 `-SkipArchive`）只跑到冒烟为止，不出 zip。
+- 输出测试、冒烟与产物结果。
 
 ## 4. API 变更
 
@@ -218,7 +220,7 @@ Cookie 约定：
 | 协议 | `tests/protocol/*` | 联系人 tel、prepare 无 token、buyer list 单次、pay_url 白名单 |
 | 传输 | `tests/protocol/test_transport.py` | 池化 timeout、GET 重试、POST 不重试、并行预热 |
 | 服务 | `tests/service/test_server_slim.py` | Cookie 鉴权、Host/Origin、health 匿名、静态路径、版本号 |
-| 构建 | 无 | `build.ps1` 测试失败即中止、stage 冒烟 |
+| 构建 | 无 | `build.ps1` 测试失败即中止、stage 冒烟、便携 zip 产出 |
 
 约束：
 
@@ -248,4 +250,4 @@ Cookie 约定：
 - ADR 0003（零第三方依赖）继续有效；本轮不引入任何库。
 - ADR 0004（冻结前后端契约）在本轮被**部分修订**：允许新增字段、允许改前端、控制类 API 增加 Cookie 鉴权。修订理由见 ADR 0005/0006。
 - ADR 0001（单订单多观演人）继续有效；本轮不改变整单原子语义。
-- ADR 0002（安装布局）继续有效；本轮只增加构建门禁，不改安装结构。
+- ADR 0002（Inno Setup 安装程序）已由 [ADR 0007](adr/0007-portable-zip-distribution.md) 取代：分发改为便携 zip，免安装语义不变；本轮只增加构建门禁与冒烟，不改运行方式。

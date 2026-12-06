@@ -68,16 +68,16 @@ _Avoid_: 返回码, 结果字典, response
 一次失败下单对引擎的意义:风控 / 售罄 / 需人工 / 权限 / 观演人 / 限购 / 已结束 / 可重试。类别在客户端内由错误码与文案判定,引擎只按类别决定继续还是停。
 _Avoid_: 错误码, 错误类型, 异常种类
 
-## 部署
+## 分发
 
-**安装实例 (Installation)**:
-一台机器上由安装程序放置的一套程序文件,位于 `{localappdata}\Programs\auto-purchase`;升级时原地覆盖,不产生第二份。
-_Avoid_: 部署, 副本, 绿色版
+**便携实例 (Portable Copy)**:
+一次 zip 解压产生的一套程序文件,位置任意(例如 `D:\tools\auto-purchase-1.0.0\`);升级 = 解压新版覆盖同名文件,卸载 = 删除目录。没有安装程序、注册表项或卸载入口。
+_Avoid_: 安装实例, 部署, 绿色版
 
 **数据目录 (Data Root)**:
-安装实例内的 `app\data`,持有 Cookie、观演人小队与 Chrome 登录 profile;卸载时整目录删除。
+便携实例根下的 `data`,持有 Cookie、观演人小队与 Chrome 登录 profile;首次运行自动创建,删除实例目录时一并删除。
 _Avoid_: 配置目录, 缓存目录, 用户目录
 
 **随附运行时 (Bundled Runtime)**:
-安装包内置的 Python 3.14 embeddable 解释器,位于 `runtime\`,由 `python314._pth` 把 `..\app` 加入 `sys.path`。
+便携实例内 `runtime\` 下的 Python 3.14 embeddable 解释器,`python314._pth` 把 `..`(实例根)加入 `sys.path`,因此 `run.bat`、`server.py` 与 `core\` 都在实例根平级。
 _Avoid_: 内置 Python, 便携 Python, 独立环境

@@ -298,16 +298,17 @@
 
 **需求**
 
-- `build.ps1` 在 staging/编译前运行 `python -m unittest discover -s tests -t .`；失败即终止。
-- staging 后用随附运行时做一次导入/`server.py --help` 冒烟；失败即终止。
-- `-SkipCompile` 仍执行测试与冒烟。
-- 构建日志明确输出测试与冒烟结果。
+- `build.ps1` 在 staging/打包前运行 `python -m unittest discover -s tests -t .`；失败即终止。
+- staging 后用随附运行时做一次导入/`server.py --help` 冒烟；失败即终止；冒烟产生的 `data\` 与 `__pycache__\` 在打包前清理。
+- `-SkipCompile` 仍执行测试与冒烟（只是不再产出 zip）。
+- 产物是便携 zip `dist\auto-purchase-<版本>.zip`，解压即用，不依赖安装程序。
+- 构建日志明确输出测试、冒烟与产物结果。
 
 **验收标准**
 
-- 故意让一个测试失败：构建在 ISCC 之前退出，退出码非 0。
+- 故意让一个测试失败：构建在打包前退出，退出码非 0。
 - stage 缺少 `core/` 或 `web/` 时冒烟失败并终止。
-- 正常构建仍产出安装包。
+- 正常构建产出 `dist\auto-purchase-<版本>.zip`，包内没有 `data\`、`tests\`、`__pycache__\`，解压后 `runtime\python.exe server.py --help` 退出码为 0。
 
 ### FR-16 日志轮转、脱敏与 payload 收敛
 
@@ -380,7 +381,7 @@
 |---|---|---|
 | P0 | FR-1 ~ FR-6 | 6 条 P0 回归用例 + 全量测试绿 |
 | P1 | FR-7 ~ FR-12 | 性能/可靠性用例 + 全量测试绿 |
-| P2 | FR-13 ~ FR-17 | 安全/构建/文档用例 + 全量测试绿 + 安装包可构建 |
+| P2 | FR-13 ~ FR-17 | 安全/构建/文档用例 + 全量测试绿 + 便携 zip 可构建 |
 
 ## 9. 风险与依赖
 

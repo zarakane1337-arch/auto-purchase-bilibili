@@ -12,6 +12,28 @@
 
 > 本段改动已随 `1.0.0` 对外发布，用户侧说明见 [docs/releases/v1.0.0.md](docs/releases/v1.0.0.md)。
 
+### 分发：移除 Inno Setup，改为便携 zip（2026-12-06）
+
+#### 变更
+
+- **产物改为 `dist\auto-purchase-<版本>.zip`**：解压即用，内嵌 Python 3.14 embeddable 运行时，目标机无需预装 Python；不安装、不写注册表、不建开始菜单、不注册卸载项。升级 = 解压新版覆盖同名文件（保留 `data\` 即保留登录态），卸载 = 删除目录
+- 构建布局扁平化：`run.bat`、`server.py`、`core\`、`web\`、`docs\`、`LICENSE.txt`、`runtime\` 同在实例根；`python*._pth` 追加 `..`（原为 `..\app`）
+- `build.ps1` 去掉 `Find-Iscc`、`winget` 安装、ISCC 版本校验与调用、语言文件检查；改用 `ZipFile.CreateFromDirectory` 产出 zip；冒烟后清掉 `data\` 与 `__pycache__\` 再打包
+- `-SkipCompile` 语义改为「门禁 + stage + 冒烟后返回，不出 zip」，新增别名 `-SkipArchive`
+- `run.bat` 去掉安装布局分支（`..\runtime`）与安装向导专用的最小化自举；缺运行时时的提示改为「便携包请确认解压完整」
+- `packaging/LICENSE.txt` 移到根目录 `LICENSE.txt`，随包分发两份（实例根与 `docs\`）
+- `.gitattributes` 去掉 `.iss` / `.isl` 的 CRLF 固定项
+
+#### 移除
+
+- `packaging/`（`auto-purchase.iss`、`ChineseSimplified.isl`）与整条 Inno Setup 构建链
+- `docs/adr/0002-inno-setup-embeddable-python.md` 标为已废弃，新增 `docs/adr/0007-portable-zip-distribution.md` 记录本次取舍
+
+#### 顺带修复
+
+- 冒烟会在 stage 里留下 `core\__pycache__\` 与空的 `data\`；以前靠 `.iss` 白名单挡住，现在打包前显式清理并复查禁止目录
+- `tests/service/test_build_gate.py` 增加断言：`build.ps1` 不得再出现 `ISCC` / `Inno Setup` / `winget` / `.iss` / `.isl`
+
 ### 抢票链路正确性与本地 API 加固（2026-12-06）
 
 #### P0 正确性

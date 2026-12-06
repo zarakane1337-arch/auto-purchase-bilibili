@@ -37,6 +37,7 @@
 - [下单链路](#下单链路)
 - [HTTP 接口](#http-接口)
 - [文件结构](#文件结构)
+- [分发](#分发)
 - [常见问题](#常见问题)
 - [注意](#注意)
 - [法律与合规](#法律与合规)
@@ -62,14 +63,18 @@
 ## 环境要求
 
 - **Windows**（`run.bat` 是为 Windows 写的；其他系统直接用命令行启动也能跑）
-- **Python 3.10 或更高**（在 3.14 上开发验证）
+- **Python 3.10 或更高**（在 3.14 上开发验证）——**用便携 zip 时不需要**，包里自带运行时
 - **Chrome 或 Edge**（只有「一键浏览器登录」需要；手动粘贴 Cookie 不需要）
 
-不需要 `pip install` 任何东西。
+不需要 `pip install` 任何东西，也不需要管理员权限，不写注册表。
 
 ---
 
 ## 快速开始
+
+**用便携包**：把 `auto-purchase-<版本>.zip` 解压到任意目录（例如 `D:\tools\auto-purchase-1.0.0\`），双击里面的 `run.bat`。包里自带 Python 运行时，目标机不用装 Python；换机器就是复制这个目录，删除目录即卸载（`data\` 一起没）。
+
+**从源码跑**（需要本机 Python 3.10+）：
 
 ```bat
 :: 双击 run.bat，或者：
@@ -301,9 +306,11 @@ curl.exe -H "Cookie: ap_session=%TOKEN%" http://127.0.0.1:8765/api/session
 
 ```
 server.py              HTTP 服务 + 路由 + SSE 日志推送
-run.bat                Windows 双击启动（自动找 python / py -3）
+run.bat                Windows 双击启动（便携包用自带 runtime，源码模式找 python / py -3）
+build.ps1              生成便携 zip：dist\auto-purchase-<版本>.zip
 README.md              本文件
 CHANGELOG.md           版本变更记录
+LICENSE.txt            随包分发的使用条款
 
 core/
   util.py              时间处理、事件总线、脱敏
@@ -319,12 +326,16 @@ web/
   style.css            样式
   app.js               交互逻辑
 
+docs/                  需求、架构、ADR、发布说明（便携包里只带 README/CHANGELOG/LICENSE 三份）
+
 data/                  运行时数据（自动生成，已 gitignore）
   state.json           Cookie / 任务观演人小队（只存 ID）
   api-token            本地 API 的 ap_session token（秘密）
   app.log              stdout/stderr 镜像；运行中超过 2 MB 轮转为 app.log.1
   browser-profile/     一键登录用的独立浏览器配置
 ```
+
+便携 zip 解压后比源码树多一个 `runtime\`（随附 Python 3.14 embeddable，`run.bat` 与它同级）；`docs\` 里只保留 README、CHANGELOG、LICENSE.txt 三份，ADR 与需求文档不进包；`data\` 在首次运行时创建。
 
 ---
 
@@ -343,7 +354,7 @@ data/                  运行时数据（自动生成，已 gitignore）
 | 抢到但没付款 | 页面会给出支付链接。会员购订单通常 **15 分钟内**要付款，超时自动取消 |
 | 一键登录弹不出浏览器 | 没装 Chrome/Edge，或者被安全软件拦了。改用「手动粘贴 Cookie」 |
 | 页面打不开 | 端口被占用。看命令行提示，它会告诉你已有实例的地址 |
-| 双击 `run.bat` 闪退 | 大概率是没装 Python。命令行跑 `python --version` 确认，或装 Python 时勾上「Add to PATH」 |
+| 双击 `run.bat` 闪退 | 便携包：解压不完整（`run.bat` 同级应有 `runtime\python.exe`），重新解压；源码模式：没装 Python 3.10+，命令行跑 `python --version` 确认，或装 Python 时勾上「Add to PATH」 |
 
 ---
 
@@ -397,22 +408,27 @@ data/                  运行时数据（自动生成，已 gitignore）
 
 ---
 
-## 打包
+## 分发
 
-普通用户不需要这一步，直接运行 `dist\auto-purchase-setup-<版本>.exe` 双击安装即可（免管理员权限，装到 `%LOCALAPPDATA%\Programs\auto-purchase`，自带 Python 运行时，目标机无需预装任何环境）。
+发行形态是**便携 zip**：`dist\auto-purchase-<版本>.zip`，解压即用。
 
-自己重新构建（需要 Windows 10+ 与 Inno Setup 6.5+，脚本会自动用 winget 装；若 PowerShell 提示「无法加载脚本」，先执行 `Set-ExecutionPolicy -Scope Process Bypass`）：
+- 包里自带 Python 3.14 embeddable 运行时（`runtime\`），目标机无需预装 Python；
+- 不安装、不写注册表、不建开始菜单、不注册卸载项——换机器复制整个目录即可；
+- 升级 = 解压新版覆盖旧目录（保留 `data\` 就不会掉登录态）；卸载 = 删除目录（`data\` 里的 Cookie 与浏览器配置一并删除，重装需重新登录）；
+- 使用条款在包根的 `LICENSE.txt`，`docs\` 里另有一份。
+
+自己重新构建（Windows 10+；若 PowerShell 提示「无法加载脚本」，先执行 `Set-ExecutionPolicy -Scope Process Bypass`）：
 
 ```powershell
-.\build.ps1                # 全自动：装 Inno Setup → 下载并校验 embeddable 包 → 打 _pth 补丁 → 编译安装包
-.\build.ps1 -SkipCompile   # 只重建 build\stage，不编译安装包
+.\build.ps1                # 测试门禁 → 下载并校验 embeddable 包 → 打 _pth 补丁 → stage → 冒烟 → 出 zip
+.\build.ps1 -SkipCompile   # 只跑门禁 + stage + 冒烟，不出 zip（别名 -SkipArchive）
 .\build.ps1 -Clean         # 先清空 build\stage 再暂存
 ```
 
-产物在 `dist\auto-purchase-setup-<版本>.exe`（约 11 MB，其中 12 MB 的运行时压缩后占大头）。版本号自动取自 `core/__init__.py`；`data\`、`__pycache__\`、`.git\` 不会进包；安装包未做数字签名，首次运行会出现 SmartScreen 的「未知发布者」，选择「仍要运行」即可。设计与取舍见 `docs/adr/0002-inno-setup-embeddable-python.md`。
+产物在 `dist\auto-purchase-<版本>.zip`（约 11 MB，embeddable 运行时占大头）。版本号自动取自 `core/__init__.py`；`data\`、`tests\`、`__pycache__\`、`.git\` 不会进包；冒烟运行产生的 `data\` 与字节码缓存在打包前会被清掉。设计与取舍见 `docs/adr/0007-portable-zip-distribution.md`（取代了早期的安装程序方案 ADR 0002）。
 
 ---
 
 ## 许可
 
-MIT。**注意：MIT 许可证只涉及代码版权，不免除任何人遵守平台协议与法律法规的义务。**
+MIT。**注意：MIT 许可证只涉及代码版权，不免除任何人遵守平台协议与法律法规的义务。** 随包分发的使用条款（七节中文免责声明）见根目录 `LICENSE.txt`，便携 zip 里根目录与 `docs\` 各一份。

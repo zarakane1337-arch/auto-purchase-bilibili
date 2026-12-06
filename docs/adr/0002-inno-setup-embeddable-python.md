@@ -1,5 +1,9 @@
 # Inno Setup 打包：per-user 安装 + 随附 embeddable Python
 
+> **状态：已废弃（2026-12-06）** · 取代者：[ADR 0007](0007-portable-zip-distribution.md)（便携 zip）
+>
+> 本文保留当时的决策与取舍，用来解释「为什么必须随附运行时」。**安装程序部分已移除**：`packaging/`（`.iss`/`.isl`）删除，产物改为 `dist\auto-purchase-<版本>.zip`，解压即用。下文的 per-user 安装目录、`app\` 分层、`..\app` 的 `_pth` 补丁、ISCC 编译步骤均已不再适用。
+
 安装包用 Inno Setup 6 封装,**每用户**安装到 `{localappdata}\Programs\auto-purchase`(`PrivilegesRequired=lowest`,全程无 UAC),并随包分发 Python 3.14 embeddable 运行时(`runtime\`),由 `python314._pth` 追加 `..\app` 把应用目录送进 `sys.path`——embeddable 包处于 isolated 模式,`PYTHONPATH` 会被忽略,所以必须改 `_pth` 而不是设环境变量。
 
 这样做而不是别的,原因有三条,都直接对着本项目的形状:项目零第三方依赖(`README`),所以不需要 pip / venv / 依赖锁,一个 12 MB 的解释器目录就是全部运行时;`server.py:24` 的 `ROOT` 基于 `__file__`,装到任意目录都能找到 `core\` 与 `web\`;per-user 安装让 `server.py:35` 的 `DATA_DIR = ROOT\data` 天然可写,`data\browser-profile` 给 Chrome 当 `--user-data-dir` 也不需要额外授权——**这是整条路线唯一零代码改动的解**。
