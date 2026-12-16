@@ -8,7 +8,7 @@
 
 ---
 
-## [1.0.1] - 2026-12-16
+## [1.0.1] - 2026-12-17
 
 审查修复后的维护发行版。继续坚持零第三方依赖与便携 zip 分发，保持“解压即用、目标机无需预装 Python”。面向用户的完整说明见 [docs/releases/v1.0.1.md](docs/releases/v1.0.1.md)。
 
@@ -32,7 +32,7 @@
 
 ### 验证
 
-- 全量 `python -m unittest discover -s tests -t .`：**249 个用例通过**（2026-12-16 实测）
+- 全量 `python -m unittest discover -s tests -t .`：**249 个用例通过**（2026-12-17 实测）
 - `build.ps1` 发布门禁：全量测试通过后才进入 staging，并使用随包 `runtime\python.exe` 执行 `server.py --help` 冒烟，冒烟痕迹在归档前清理
 - 发行包为 `dist/auto-purchase-1.0.1.zip`，随附 Python 3.14.2 embeddable（amd64），不含 `data/`、`tests/`、`__pycache__/`
 
