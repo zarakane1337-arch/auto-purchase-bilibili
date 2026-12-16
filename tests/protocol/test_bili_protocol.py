@@ -333,6 +333,8 @@ class ClassifyErrorTest(unittest.TestCase):
             ((0, "活动已结束"), "closed"),
             ((0, "项目不存在"), "closed"),
             ((0, "商品已下架"), "closed"),
+            ((0, "接口繁忙，请稍后再试"), "risk"),
+            ((0, "操作超限"), "risk"),
             ((0, "系统繁忙，请稍后再试"), "retry"),
             (("0", ""), "retry"),
         ]

@@ -57,6 +57,10 @@ class CollectCfgContractTest(unittest.TestCase):
         self.assertIn("fire_seconds: Math.max(1,", body)
         self.assertIn("retry_ms: Math.max(50,", body)
 
+    def test_retry_default_is_raised_consistently(self):
+        self.assertIn('id="opt-retry" min="50" max="2000" step="10" value="250"', INDEX_SRC)
+        self.assertIn("retry_ms: Math.max(50, Number($('opt-retry').value) || 250)", js_function("collectCfg"))
+
     def test_max_seconds_is_only_sent_for_monitor(self):
         body = js_function("collectCfg")
         self.assertIn("if (STATE.mode === 'monitor')", body)

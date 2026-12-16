@@ -12,6 +12,7 @@ core.bili；引擎只消费 OrderSuccess / OrderFailure，并据此决定
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 import uuid
@@ -32,6 +33,16 @@ MODES = ("timed", "now", "monitor")
 
 # 等待期间每隔这么久补一次 3 轮对时；offset 变了要立刻重算开抢 deadline。
 RESYNC_INTERVAL_S = 45.0
+
+# 重试 / 轮询间隔的默认随机抖动比例（±30%）：避免「恒定间隔」这类机器特征。
+# 可在任务配置里用 jitter 覆盖（0 表示关闭抖动）。风控指数退避不参与抖动。
+DEFAULT_JITTER = 0.3
+DEFAULT_RETRY_MS = 250
+MIN_RETRY_MS = 50
+MIN_RETRY_S = MIN_RETRY_MS / 1000.0
+# 开抢瞬间只做极小抖动：最大偏移 = 本预算 × jitter（上限 0.9），确保仍小于
+# 预热提前停止的 100ms，不破坏 ±100ms 的开抢精度契约。
+FIRE_JITTER_MAX_S = 0.05
 
 STATUS_TEXT = {
     "pending": "排队中",
@@ -117,7 +128,7 @@ class Task:
 
 
 class Engine:
-    def __init__(self, client, bus, clock=None, id_factory=None, order_lock_factory=None):
+    def __init__(self, client, bus, clock=None, id_factory=None, order_lock_factory=None, rng=None):
         self.client = client
         self.bus = bus
         # 时钟与任务 ID 是引擎唯一的「现在」与「身份」来源：生产默认是系统时钟
@@ -126,6 +137,8 @@ class Engine:
         self.id_factory = id_factory or new_task_id
         # 下单锁只用于测试里确认「worker 真的卡在锁上」；生产仍用普通 Lock。
         self.order_lock_factory = order_lock_factory or threading.Lock
+        # 抖动随机源：测试注入固定种子后，重试/轮询间隔可重现。
+        self._rng = rng or random.Random()
         self._tasks: dict[str, Task] = {}
         self._lock = threading.Lock()
 
@@ -201,11 +214,19 @@ class Engine:
         cfg.setdefault("single_order", True)
 
         warnings = []
-        raw_retry = int(cfg.get("retry_ms", 800))
-        if raw_retry < 50:
-            warnings.append("retry_ms=%d 低于下限 50ms，已按 50ms 执行" % raw_retry)
-            raw_retry = 50
+        raw_retry = int(cfg.get("retry_ms", DEFAULT_RETRY_MS))
+        if raw_retry < MIN_RETRY_MS:
+            warnings.append("retry_ms=%d 低于下限 %dms，已按 %dms 执行"
+                            % (raw_retry, MIN_RETRY_MS, MIN_RETRY_MS))
+            raw_retry = MIN_RETRY_MS
         cfg["retry_ms"] = raw_retry
+
+        # 抖动比例：默认 ±30%，clamp 到 [0, 0.9]；0 表示关闭抖动。
+        try:
+            jitter = float(cfg.get("jitter", DEFAULT_JITTER))
+        except (TypeError, ValueError):
+            jitter = DEFAULT_JITTER
+        cfg["jitter"] = max(0.0, min(0.9, jitter))
 
         raw_fire = int(cfg.get("fire_seconds", 60))
         if raw_fire < 1:
@@ -397,14 +418,29 @@ class Engine:
             self.clock.sleep(seconds, task.stop_flag)
         return not task.stop_flag.is_set()
 
+    def _jitter(self, seconds: float, ratio: float) -> float:
+        """给固定间隔加 ±ratio 的随机抖动；ratio<=0 时原样返回，便于测试关闭抖动。"""
+        if seconds <= 0 or ratio <= 0:
+            return seconds
+        return seconds * (1.0 + self._rng.uniform(-ratio, ratio))
+
+    def _fire_jitter(self, ratio: float) -> float:
+        """开抢时刻相对目标的极小偏移；幅度随 jitter 缩放，0 表示精确打点。"""
+        if ratio <= 0:
+            return 0.0
+        bound = FIRE_JITTER_MAX_S * ratio
+        return self._rng.uniform(-bound, bound)
+
     # ---------- 三种模式 ----------
     def _run_timed(self, task: Task, ctx: dict, log) -> None:
         cfg = task.cfg
         # 内部唯一时间基准是服务器 epoch；等待前才换算成本机 deadline。
         target_server_ms = int(cfg["target_server_ms"])
         target_server = target_server_ms / 1000.0
+        ratio = float(cfg.get("jitter", DEFAULT_JITTER))
+        fire_server = target_server + self._fire_jitter(ratio)
         lead = max(0, int(cfg.get("lead_ms", 1500))) / 1000.0
-        fire_local = self.client.ts.to_local(target_server)
+        fire_local = self.client.ts.to_local(fire_server)
         remain = fire_local - self.clock.now()
 
         log("开抢时间 %s（服务器时间），距今 %s" % (fmt_time(target_server_ms), human_delta(remain)))
@@ -415,12 +451,13 @@ class Engine:
             log("预热跳过：lead_ms=0")
         else:
             # _sleep_until 接受服务器 epoch；补对时改了 offset 会按新 deadline 重算。
-            prewarm_server = target_server - lead
+            prewarm_lead = self._jitter(lead, ratio)
+            prewarm_server = target_server - prewarm_lead
             if self.clock.now() < self.client.ts.to_local(prewarm_server):
                 if not self._sleep_until(task, prewarm_server, log):
                     return self._finish(task, "stopped", "已手动停止", log)
-            fire_local = self.client.ts.to_local(target_server)
-            remain = fire_local - self.clock.now()
+            target_local = self.client.ts.to_local(target_server)
+            remain = target_local - self.clock.now()
             if remain < 0.2:
                 log("预热跳过：距开抢不足 200ms", "warn")
             else:
@@ -430,7 +467,7 @@ class Engine:
                     done = self.client.show.prewarm(
                         count,
                         path="/",
-                        deadline=fire_local - 0.1,
+                        deadline=target_local - 0.1,
                         max_parallel=count,
                     )
                     if done >= count:
@@ -440,7 +477,7 @@ class Engine:
                 except Exception as exc:
                     log("预热失败，继续（不影响开抢）：%s" % exc, "warn")
 
-        if not self._sleep_until(task, target_server, log):
+        if not self._sleep_until(task, fire_server, log):
             return self._finish(task, "stopped", "已手动停止", log)
 
         self._set_status(task, "firing", "开抢")
@@ -482,16 +519,17 @@ class Engine:
         pid = cfg["project_id"]
         sku_id = cfg["sku_id"]
         interval = max(200, int(cfg.get("monitor_ms", 800))) / 1000.0
+        ratio = float(cfg.get("jitter", DEFAULT_JITTER))
         deadline = self.clock.now() + int(cfg.get("max_seconds", 1800))
         self._set_status(task, "monitoring", "蹲票中，检测库存…")
-        log("蹲票模式启动，轮询间隔 %.1fs" % interval)
+        log("蹲票模式启动，轮询间隔 %.1fs（±%d%% 抖动）" % (interval, round(ratio * 100)))
 
         while not task.stop_flag.is_set() and self.clock.now() < deadline:
             try:
                 stock, sku = cli.stock_of(pid, sku_id)
             except Exception as exc:
                 log("查询库存失败：%s" % exc, "warn")
-                self._sleep(task, interval)
+                self._sleep(task, self._jitter(interval, ratio))
                 continue
 
             if sku is None:
@@ -500,7 +538,7 @@ class Engine:
 
             if stock is not None and stock <= 0:
                 task.detail = "库存 0，等待回流"
-                self._sleep(task, interval)
+                self._sleep(task, self._jitter(interval, ratio))
                 continue
 
             log("检测到可购（库存 %s），开始下单" % ("未知" if stock is None else stock))
@@ -512,7 +550,7 @@ class Engine:
                 return
             log("本轮未成功，回到蹲票", "warn")
             self._set_status(task, "monitoring", "继续蹲票")
-            self._sleep(task, interval)
+            self._sleep(task, self._jitter(interval, ratio))
 
         if task.stop_flag.is_set():
             return self._finish(task, "stopped", "已手动停止", log)
@@ -572,7 +610,8 @@ class Engine:
         count = len(buyers)  # 每人 1 张；整单原子
         price = ctx["price"]
         extra = cfg.get("extra_fields") or {}
-        retry_s = max(0, int(cfg.get("retry_ms", 800))) / 1000.0
+        retry_s = max(MIN_RETRY_MS, int(cfg.get("retry_ms", DEFAULT_RETRY_MS))) / 1000.0
+        jitter_ratio = float(cfg.get("jitter", DEFAULT_JITTER))
         # 单轮开抢的窗口，与整场任务的 max_seconds 分开：
         # 蹲票模式一轮抢不到要能回到轮询，不能被单轮吃满整个蹲票窗口。
         fire_seconds = max(1, int(cfg.get("fire_seconds", 60)))
@@ -662,7 +701,11 @@ class Engine:
                     log("第 %d 次未成功：%s（%s）" % (nf, task.last_error, res.category), "warn")
                 if self.clock.now() > deadline:
                     return
-                if not self._sleep(task, backoff(res.category)):
+                delay = backoff(res.category)
+                # 风控退避保持确定性；普通重试加抖动，避免恒定间隔。
+                if not is_backoff(res.category):
+                    delay = max(MIN_RETRY_S, self._jitter(delay, jitter_ratio))
+                if not self._sleep(task, delay):
                     return
 
         def worker(idx: int) -> None:
