@@ -78,3 +78,8 @@ $RECYCLE.BIN/
 # 构建产物（build.ps1）
 build/
 dist/
+
+# >>> clear >>>
+# 由 clear 维护；重跑会重建本段，自定义规则请写在本段外
+/.dsh-progress/
+# <<< clear <<<

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import email.utils
+import gzip
 import http.client
 import json
 import socket
@@ -14,14 +15,70 @@ import ssl
 import statistics
 import threading
 import time
+import zlib
 from urllib.parse import urlencode
+
+# Chrome 版本是单一来源：UA、sec-ch-ua 都从它派生，避免自相矛盾。
+CHROME_VERSION = "131.0.0.0"
+CHROME_MAJOR = CHROME_VERSION.split(".")[0]
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/%s Safari/537.36" % CHROME_VERSION
 )
 
+# sec-ch-ua 的品牌串（近似 Chrome 131 的 Client Hints 形状）。
+SEC_CH_UA = '"Chromium";v="%s", "Not_A Brand";v="24", "Google Chrome";v="%s"' % (
+    CHROME_MAJOR, CHROME_MAJOR
+)
+
+# 浏览器常见请求头（标准库能发的子集）。Accept-Encoding 只声明 gzip/deflate，
+# 因为标准库解不了 br/zstd。
+DEFAULT_BROWSER_HEADERS = {
+    "User-Agent": DEFAULT_UA,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "sec-ch-ua": SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-site": "same-site",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+}
+
+
+def _default_browser_headers() -> dict:
+    """每次请求一份可独立覆盖的默认浏览器头。"""
+    hdrs = dict(DEFAULT_BROWSER_HEADERS)
+    hdrs["Connection"] = "keep-alive"
+    return hdrs
+
+
 SSL_CTX = ssl.create_default_context()
+
+
+def _decode_body(data: bytes, encoding: str) -> bytes:
+    """按 Content-Encoding 解压响应体；无法识别、截断或解压失败时返回原始字节。"""
+    if not data or not encoding:
+        return data
+    enc = encoding.strip().lower()
+    if enc == "gzip":
+        try:
+            return gzip.decompress(data)
+        except (OSError, EOFError, zlib.error):
+            return data
+    if enc == "deflate":
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            decoder = zlib.decompressobj(wbits)
+            try:
+                out = decoder.decompress(data) + decoder.flush()
+            except zlib.error:
+                continue
+            if decoder.eof:
+                return out
+        return data
+    return data
 
 
 class Resp:
@@ -178,12 +235,7 @@ class HostClient:
         if params:
             sep = "&" if "?" in path else "?"
             path = path + sep + urlencode(params)
-        hdrs = {
-            "User-Agent": DEFAULT_UA,
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Connection": "keep-alive",
-        }
+        hdrs = _default_browser_headers()
         if headers:
             hdrs.update(headers)
         if body is not None:
@@ -206,6 +258,9 @@ class HostClient:
                 raw = conn.getresponse()
                 got_response = True
                 data = raw.read()
+                enc = (raw.getheader("Content-Encoding") or "").strip().lower()
+                if enc:
+                    data = _decode_body(data, enc)
                 elapsed = time.time() - t0
                 h = {}
                 rawh = []
@@ -297,10 +352,8 @@ class HostClient:
                 try:
                     if cancel.is_set():
                         return
-                    conn.request("HEAD", path, headers={
-                        "User-Agent": DEFAULT_UA,
-                        "Connection": "keep-alive",
-                    })
+                    head_headers = _default_browser_headers()
+                    conn.request("HEAD", path, headers=head_headers)
                     raw = conn.getresponse()
                     raw.read()  # HEAD 没有响应体；读一次兼容错误页
                     expired = (

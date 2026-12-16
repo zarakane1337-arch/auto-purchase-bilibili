@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 from urllib.parse import quote, urlparse
 
@@ -24,6 +25,11 @@ API_HOST = "api.bilibili.com"
 
 REFERER_HOME = "https://show.bilibili.com/"
 REFERER_DETAIL = "https://show.bilibili.com/platform/detail.html?id=%s"
+
+# 下单体 clickPosition 的坐标范围：模拟常见桌面分辨率下的点按位置，随机取值，
+# 避免固定 (1325, 885) 成为长期不变的静态指纹。（x 右半屏、y 中下部）
+CLICK_X_MIN, CLICK_X_MAX = 640, 1920
+CLICK_Y_MIN, CLICK_Y_MAX = 360, 1080
 
 # 下单接口的请求体编码。浏览器走 form-urlencoded；但本机 HTTP 客户端发 form
 # 可能被网关判成非浏览器请求（-412），默认用 JSON 提交。
@@ -245,7 +251,9 @@ _FATAL_CLOSED = ("已结束", "不存在", "已下架", "已取消", "无法购�
 # 站点侧限流/风控：沿用 code+msg 的字面量特征（-412、900001 拥堵、
 # 80110374 service error 等）。撞这些码时只能退避，按普通重试去连撞
 # 只会把冷却时间越撞越长。
-_RISK_TOKENS = ("412", "拥堵", "900001", "352", "80110374", "service error")
+_RISK_TOKENS = (
+    "412", "拥堵", "接口繁忙", "超限", "900001", "352", "80110374", "service error",
+)
 _SOLDOUT_KW = ("售罄", "已售完", "无票", "库存不足", "sold out")
 _NEED_MANUAL_KW = ("需要人工", "需人工", "人工处理", "风控验证", "滑块", "验证码")
 
@@ -374,10 +382,12 @@ class BiliClient:
         show_host: str = SHOW_HOST,
         show_port: int | None = None,
         encode: str | None = None,
+        rng=None,
     ):
         """scheme / show_host / show_port 只用于把请求指向本地桩，默认值与线上一致。
 
         encode 是下单请求体的编码，构造期解析：显式参数 > BILI_ENCODE > 默认 json。
+        rng 是 clickPosition 的随机源；测试可注入固定种子的 Random。
         """
         self.store = store
         if encode is not None and str(encode).strip():
@@ -388,6 +398,7 @@ class BiliClient:
         self.passport = HostClient(PASSPORT_HOST, pool_size=4)
         self.api = HostClient(API_HOST, pool_size=4)
         self.ts = TimeSync(self.show)
+        self._rng = rng if rng is not None else random.Random()
 
     # ---------- 登录态 ----------
     def cookies(self) -> dict:
@@ -607,11 +618,12 @@ class BiliClient:
         except Exception:
             return now_ms()
 
-    @staticmethod
-    def _click_position(now_ms_value: int) -> dict:
-        """模拟浏览器里的「点按」事件，坐标落在常见屏幕右侧按钮区。"""
+    def _click_position(self, now_ms_value: int) -> dict:
+        """模拟浏览器里的「点按」事件：坐标在合理屏幕范围内随机，避免写死。"""
         origin = now_ms_value - 8000
-        return {"x": 1325, "y": 885, "origin": origin, "now": now_ms_value}
+        x = self._rng.randint(CLICK_X_MIN, CLICK_X_MAX)
+        y = self._rng.randint(CLICK_Y_MIN, CLICK_Y_MAX)
+        return {"x": x, "y": y, "origin": origin, "now": now_ms_value}
 
     def prepare(self, project_id: int, screen_id: int, sku_id: int, count: int = 1,
                 order_type: int = 1, extra: dict | None = None) -> dict:

@@ -140,7 +140,12 @@ class MonitorModeClockTest(unittest.TestCase):
         self.assertEqual(task.status, "success")
         self.assertEqual(bus.statuses(task.id), ["preparing", "monitoring", "firing", "success"])
         self.assertGreaterEqual(client.count("stock_of"), 4, "库存为 0 时应继续轮询")
-        self.assertIn(0.8, clock.recorded(), "轮询间隔必须走注入时钟，记录=%r" % (clock.recorded(),))
+        sleeps = clock.recorded()
+        self.assertTrue(sleeps, "轮询间隔必须走注入时钟，记录=%r" % (sleeps,))
+        self.assertTrue(
+            all(0.8 * (1 - 0.3) <= s <= 0.8 * (1 + 0.3) for s in sleeps),
+            "轮询间隔必须带 ±30%% 抖动且走注入时钟，记录=%r" % (sleeps,),
+        )
         self.assertLess(elapsed, 1.0, "假时钟下蹲票轮询不得真实阻塞（实际 %.2fs）" % elapsed)
 
 
@@ -158,7 +163,12 @@ class FireRetryClockTest(unittest.TestCase):
 
         self.assertEqual(task.status, "failed", "一直未成单的任务最终落 failed")
         self.assertGreaterEqual(client.count("submit_order"), 2, "失败后必须继续重试")
-        self.assertIn(0.05, clock.recorded(), "重试间隔必须走注入时钟，记录=%r" % (clock.recorded(),))
+        sleeps = clock.recorded()
+        self.assertTrue(sleeps, "重试间隔必须走注入时钟，记录=%r" % (sleeps,))
+        self.assertTrue(
+            all(0.05 <= s <= 0.05 * (1 + 0.3) for s in sleeps),
+            "重试间隔必须带 ±30%% 抖动、不低于 50ms 下限且走注入时钟，记录=%r" % (sleeps,),
+        )
         self.assertLess(elapsed, 1.0, "假时钟下重试退避不得真实阻塞（实际 %.2fs）" % elapsed)
 
 

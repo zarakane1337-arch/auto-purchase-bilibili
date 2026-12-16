@@ -568,7 +568,7 @@
       addr_tel: ctel,
       deliver: $('deliver').value,
       concurrency: Math.max(1, Math.min(5, Number($('opt-concurrency').value) || 2)),
-      retry_ms: Math.max(50, Number($('opt-retry').value) || 50),
+      retry_ms: Math.max(50, Number($('opt-retry').value) || 250),
       lead_ms: Math.max(0, Number($('opt-lead').value) || 0),
       fire_seconds: Math.max(1, Number($('opt-fire').value) || 1),
       monitor_ms: Math.max(200, Number($('opt-monitor').value) || 800),
