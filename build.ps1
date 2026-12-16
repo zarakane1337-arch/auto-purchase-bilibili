@@ -37,7 +37,7 @@ function Write-Step([string]$Message) {
 # ---------------------------------------------------------------- 1. version
 $initPy = Join-Path $Root 'core\__init__.py'
 $hit = Select-String -Path $initPy -Pattern '__version__\s*=\s*[''"]([^''"]+)[''"]' | Select-Object -First 1
-if (-not $hit) { throw 'cannot read __version__ from ' + $initPy + ' (expect: __version__ = "1.0.0")' }
+if (-not $hit) { throw 'cannot read __version__ from ' + $initPy + ' (expect: __version__ = "1.0.1")' }
 $Version = $hit.Matches[0].Groups[1].Value
 Write-Step "app version: $Version"
 
