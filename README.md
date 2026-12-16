@@ -63,7 +63,7 @@
 
 ## 快速开始
 
-**用发行包**：把 `auto-purchase-<版本>.zip` 解压到任意目录（例如 `D:\tools\auto-purchase-1.0.0\`），双击里面的 `run.bat`。
+**用发行包**：把 `auto-purchase-<版本>.zip` 解压到任意目录（例如 `D:\tools\auto-purchase-1.0.1\`），双击里面的 `run.bat`。
 
 - 包里自带 Python 运行时，目标机不用装 Python；
 - 换机器 = 复制整个目录；卸载 = 删除目录（`data\` 一并删除，重装需重新登录）；
