@@ -415,8 +415,9 @@ class BiliClient:
         ck = self.cookies()
         return bool(ck.get("SESSDATA") and ck.get("bili_jct"))
 
-    def set_cookie_string(self, raw: str) -> dict:
-        """解析从浏览器复制出来的 Cookie 串。"""
+    @staticmethod
+    def parse_cookie_string(raw: str) -> dict:
+        """解析候选 Cookie，不改变当前登录态。"""
         cookies = {}
         for part in str(raw or "").replace("\n", ";").split(";"):
             part = part.strip()
@@ -428,14 +429,28 @@ class BiliClient:
                 cookies[k] = v
         if not cookies:
             raise ValueError("没有解析到任何 Cookie，请重新复制")
+        return cookies
+
+    def set_cookie_string(self, raw: str) -> dict:
+        cookies = self.parse_cookie_string(raw)
         self.store.set("cookies", cookies)
         return cookies
 
-    def logout(self) -> None:
-        self.store.drop("cookies")
-        self.store.drop("user")
+    def commit_login(self, cookies: dict, user: dict) -> None:
+        # 凭证与账号信息必须作为一个事务写入。
+        self.store.update({"cookies": cookies, "user": user})
 
-    def _headers(self, referer: str | None = None, extra: dict | None = None) -> dict:
+    def logout(self) -> None:
+        self.store.drop("cookies", "user")
+
+    def session_snapshot(self) -> dict:
+        state = self.store.get_many("cookies", "user")
+        ck = state.get("cookies") or {}
+        return {"logged_in": bool(ck.get("SESSDATA") and ck.get("bili_jct")),
+                "user": state.get("user") or {}, "cookie_keys": sorted(ck)}
+
+    def _headers(self, referer: str | None = None, extra: dict | None = None,
+                 *, cookies: dict | None = None) -> dict:
         h = {
             "User-Agent": DEFAULT_UA,
             "Referer": referer or REFERER_HOME,
@@ -443,7 +458,8 @@ class BiliClient:
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
-        ck = self.cookie_header()
+        ck = self.cookie_header() if cookies is None else "; ".join(
+            "%s=%s" % (k, v) for k, v in cookies.items())
         if ck:
             h["Cookie"] = ck
         if extra:
@@ -451,9 +467,13 @@ class BiliClient:
         return h
 
     # ---------- 账号信息 ----------
-    def nav(self) -> dict:
+    def validate_login(self, cookies: dict) -> dict:
+        """仅验证候选登录态；调用成功也不保存，不影响原账号。"""
+        if not cookies.get("SESSDATA") or not cookies.get("bili_jct"):
+            raise BiliError(-101, "Cookie 缺少必要登录字段，请重新登录")
         try:
-            resp = self.api.get("/x/web-interface/nav", headers=self._headers(REFERER_HOME))
+            resp = self.api.get("/x/web-interface/nav", headers=self._headers(
+                REFERER_HOME, cookies=cookies))
             data = resp.json() or {}
         except Exception as exc:
             raise BiliError(-1, "网络异常：%s" % exc) from exc
@@ -467,6 +487,10 @@ class BiliClient:
             "vip": (d.get("vipStatus") == 1),
             "level": (d.get("level_info") or {}).get("current_level"),
         }
+        return user
+
+    def nav(self) -> dict:
+        user = self.validate_login(self.cookies())
         self.store.set("user", user)
         return user
 

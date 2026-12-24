@@ -280,6 +280,13 @@ class Engine:
         task.thread.start()
         return task
 
+    def has_active_task(self) -> bool:
+        """账号变更前检查任务是否仍处于执行过程（含线程收尾）。"""
+        with self._lock:
+            return any(t.status in ("pending", "preparing", "waiting", "firing", "monitoring")
+                       or (t.thread is not None and t.thread.is_alive())
+                       for t in self._tasks.values())
+
     def stop(self, tid: str) -> bool:
         with self._lock:
             task = self._tasks.get(tid)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -28,38 +29,26 @@ class RecordingBus:
         self.events.append(dict(event))
 
 
-class _Store:
-    def __init__(self) -> None:
-        self.saved: dict = {}
-
-    def set(self, key, value) -> None:
-        self.saved[key] = value
-
-
 class FakeClient:
     def __init__(self, cookies=None, user=None, nav_error=None) -> None:
         self._cookies = dict(cookies or {})
         self.user = user or {"uname": "张三", "mid": 7}
         self.nav_error = nav_error
-        self.store = _Store()
-        self.set_calls: list = []
-        self.nav_calls = 0
-        self.logout_calls = 0
+        self.commit_calls: list = []
+        self.validate_calls: list = []
 
     def cookies(self) -> dict:
         return dict(self._cookies)
 
-    def set_cookie_string(self, header: str) -> None:
-        self.set_calls.append(header)
-
-    def nav(self) -> dict:
-        self.nav_calls += 1
+    def validate_login(self, cookies: dict) -> dict:
+        self.validate_calls.append(dict(cookies))
         if self.nav_error is not None:
             raise self.nav_error
         return dict(self.user)
 
-    def logout(self) -> None:
-        self.logout_calls += 1
+    def commit_login(self, cookies, user) -> None:
+        self.commit_calls.append((dict(cookies), dict(user)))
+        self._cookies = dict(cookies)
 
 
 class BrowserLoginTest(unittest.TestCase):
@@ -146,7 +135,7 @@ class BrowserLoginTest(unittest.TestCase):
 
         self.assertEqual(login.status()["state"], "logged_in")
         self.assertEqual(login.status()["user"]["uname"], "已登录")
-        self.assertEqual(len(client.set_calls), 1)
+        self.assertEqual(len(client.commit_calls), 1)
         self.assertTrue(any("已通过浏览器自动登录" in e.get("msg", "") for e in bus.events))
 
     def test_finish_validation_failure_restores_old_cookie(self):
@@ -160,7 +149,8 @@ class BrowserLoginTest(unittest.TestCase):
         login._finish({"SESSDATA": "new", "bili_jct": "b"}, login._stop)
 
         self.assertEqual(login.status()["state"], "error")
-        self.assertEqual(client.store.saved.get("cookies"), {"SESSDATA": "old-cookie"})
+        self.assertEqual(client.cookies(), {"SESSDATA": "old-cookie"})
+        self.assertEqual(client.commit_calls, [])
         self.assertIn("校验失败", login.status()["message"])
 
     def test_cancel_during_finish_keeps_idle_and_skips_validation(self):
@@ -172,8 +162,74 @@ class BrowserLoginTest(unittest.TestCase):
         login._finish({"SESSDATA": "a", "bili_jct": "b"}, login._stop)
 
         self.assertEqual(login.status()["state"], "idle")
-        self.assertEqual(client.set_calls, [])
-        self.assertEqual(client.nav_calls, 0)
+        self.assertEqual(client.commit_calls, [])
+        self.assertEqual(client.validate_calls, [])
+
+    def test_cancel_while_validation_is_in_flight_never_commits(self):
+        client = FakeClient(cookies={"SESSDATA": "old-cookie"})
+        login = self.make_login(client=client)
+        login.state = "waiting"
+        entered, release = threading.Event(), threading.Event()
+
+        def validate(_cookies):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError("test timeout")
+            return {"mid": 42}
+
+        with mock.patch.object(client, "validate_login", side_effect=validate):
+            worker = threading.Thread(target=login._finish,
+                                      args=({"SESSDATA": "new", "bili_jct": "new"}, login._stop))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(client.cookies(), {"SESSDATA": "old-cookie"})
+                login.cancel()
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(login.status()["state"], "idle")
+        self.assertEqual(client.commit_calls, [])
+
+    def test_old_validation_cannot_overwrite_new_login(self):
+        client = FakeClient(cookies={"SESSDATA": "old"})
+        login = self.make_login(client=client)
+        login.state = "waiting"
+        old_stop = login._stop
+        entered, release = threading.Event(), threading.Event()
+
+        def validate(cookies):
+            if cookies["SESSDATA"] == "first":
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError("test timeout")
+                return {"mid": 1}
+            return {"mid": 2}
+
+        with mock.patch.object(client, "validate_login", side_effect=validate):
+            worker = threading.Thread(target=login._finish,
+                                      args=({"SESSDATA": "first", "bili_jct": "f"}, old_stop))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                login.cancel()
+                with login._lock:
+                    login._stop = threading.Event()
+                    login.state = "waiting"
+                login._finish({"SESSDATA": "second", "bili_jct": "s"}, login._stop)
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertEqual(login.status()["user"]["mid"], 2)
+        self.assertEqual([u["mid"] for _, u in client.commit_calls], [2])
+        self.assertEqual(client.cookies()["SESSDATA"], "second")
+
+    def test_cancel_after_success_does_not_misreport_login(self):
+        login = self.make_login()
+        login.state = "waiting"
+        login._finish({"SESSDATA": "a", "bili_jct": "b"}, login._stop)
+        self.assertEqual(login.cancel()["state"], "logged_in")
 
 
 if __name__ == "__main__":

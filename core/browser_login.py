@@ -111,6 +111,9 @@ class BrowserLogin:
 
     def cancel(self) -> dict:
         with self._lock:
+            # 提交完成后的取消不得伪装成撤销已成功的登录。
+            if self.state == "logged_in":
+                return self.status()
             stop = self._stop
             stop.set()
             self.state = "idle"
@@ -306,34 +309,29 @@ class BrowserLogin:
         stop = stop or self._stop
         if stop.is_set():
             return
-        header = "; ".join("%s=%s" % (k, v) for k, v in cookies.items())
         with self._lock:
             if self._stop is not stop or stop.is_set():
                 return
             self.message = "已抓到 Cookie，正在校验账号…"
-        old = dict(self.client.cookies() or {})
-        if stop.is_set():
-            return
         try:
-            self.client.set_cookie_string(header)
-            user = self.client.nav()
+            # 网络验证在锁外进行，取消无需等网络返回。验证期间不改 Store。
+            user = self.client.validate_login(cookies) or {}
         except Exception as exc:
-            # 校验失败：把原来能用的登录态还原，别把用户已经登好的账号搞掉
-            try:
-                if old:
-                    self.client.store.set("cookies", old)
-                else:
-                    self.client.logout()
-            except Exception:
-                pass
             if self._set_state(stop, "error", "抓到 Cookie 但校验失败：%s" % exc):
                 self._log("error", "浏览器登录失败：%s" % exc)
             return
-        user = user or {}
-        if self._set_state(
-            stop, "logged_in",
-            "登录成功：%s" % (user.get("uname") or ""),
-            user=user,
-        ):
-            self._log("info", "已通过浏览器自动登录：%s（UID %s）"
-                      % (user.get("uname") or "-", user.get("mid") or "-"))
+        try:
+            with self._lock:
+                # 取消或重新启动后，旧线程不允许提交凭证或账号。
+                if self._stop is not stop or stop.is_set():
+                    return
+                self.client.commit_login(cookies, user)
+                self._set_state(stop, "logged_in",
+                                "登录成功：%s" % (user.get("uname") or ""),
+                                user=user)
+        except Exception as exc:
+            if self._set_state(stop, "error", "抓到 Cookie 但保存失败：%s" % exc):
+                self._log("error", "浏览器登录失败：%s" % exc)
+            return
+        self._log("info", "已通过浏览器自动登录：%s（UID %s）"
+                  % (user.get("uname") or "-", user.get("mid") or "-"))

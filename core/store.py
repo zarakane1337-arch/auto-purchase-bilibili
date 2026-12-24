@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import tempfile
 import threading
 
 
@@ -24,31 +25,52 @@ class Store:
             except (OSError, ValueError):
                 self._data = {}
 
+    def _persist(self, data: dict) -> None:
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(self.path) + ".", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     def save(self) -> None:
         with self._lock:
-            folder = os.path.dirname(self.path)
-            if folder:
-                os.makedirs(folder, exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
+            self._persist(self._data)
+
+    def _commit(self, data: dict) -> None:
+        # 持锁序列化，只有磁盘写入成功才替换内存状态。
+        self._persist(data)
+        self._data = data
 
     def get(self, key: str, default=None):
         with self._lock:
             return copy.deepcopy(self._data.get(key, default))
 
-    def set(self, key: str, value) -> None:
+    def get_many(self, *keys: str) -> dict:
+        """在一个锁内读取相关字段，避免拿到不同版本的登录态。"""
         with self._lock:
-            self._data[key] = copy.deepcopy(value)
-            self.save()
+            return copy.deepcopy({key: self._data.get(key) for key in keys})
+
+    def set(self, key: str, value) -> None:
+        self.update({key: value})
 
     def update(self, patch: dict) -> None:
         with self._lock:
-            self._data.update(copy.deepcopy(patch or {}))
-            self.save()
+            data = self._data.copy()
+            data.update(copy.deepcopy(patch or {}))
+            self._commit(data)
 
-    def drop(self, key: str) -> None:
+    def drop(self, *keys: str) -> None:
         with self._lock:
-            self._data.pop(key, None)
-            self.save()
+            data = self._data.copy()
+            for key in keys:
+                data.pop(key, None)
+            self._commit(data)

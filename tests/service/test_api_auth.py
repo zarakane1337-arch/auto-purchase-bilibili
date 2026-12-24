@@ -214,7 +214,8 @@ class ApiAuthTest(unittest.TestCase):
             with open(secret, "w", encoding="utf-8") as fh:
                 fh.write("TOP-SECRET")
 
-            self.assertEqual(SERVER.resolve_static_path("/index.html", web), index)
+            self.assertEqual(os.path.normcase(SERVER.resolve_static_path("/index.html", web)),
+                             os.path.normcase(os.path.realpath(index)))
             self.assertIsNone(SERVER.resolve_static_path("../web2/secret.txt", web))
             self.assertIsNone(
                 SERVER.resolve_static_path("%2e%2e%2fweb2%2fsecret.txt", web)

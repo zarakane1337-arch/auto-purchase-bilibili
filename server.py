@@ -60,6 +60,8 @@ STORE = Store(os.path.join(DATA_DIR, "state.json"))
 CLIENT = BiliClient(STORE)
 ENGINE = Engine(CLIENT, BUS)
 BROWSER = BrowserLogin(CLIENT, BUS, os.path.join(DATA_DIR, "browser-profile"))
+# 序列化任务启动与账号变更。浏览器登录异步进行，等待/校验状态也阻止任务启动。
+ACCOUNT_LOCK = threading.RLock()
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -331,14 +333,17 @@ def api_health(h, m, q):
 
 
 def api_session(h, m, q):
-    user = STORE.get("user") or {}
-    ck = CLIENT.cookies()
-    h.json(200, {
-        "ok": True,
-        "logged_in": CLIENT.is_logged_in(),
-        "user": user,
-        "cookie_keys": sorted(ck.keys()),
-    })
+    h.json(200, {"ok": True, **CLIENT.session_snapshot()})
+
+
+def require_no_active_task():
+    if ENGINE.has_active_task():
+        raise RuntimeError("任务仍在运行，请先停止并等待任务结束后再变更账号")
+
+
+def require_no_browser_login():
+    if BROWSER.status()["state"] in ("launching", "waiting"):
+        raise RuntimeError("浏览器登录仍在进行，请先完成或取消登录")
 
 
 def api_login_cookie(h, m, q):
@@ -346,37 +351,50 @@ def api_login_cookie(h, m, q):
     raw = str(body.get("cookie") or "").strip()
     if not raw:
         raise ValueError("Cookie 不能为空")
-    CLIENT.set_cookie_string(raw)
-    try:
-        user = CLIENT.nav()
-    except BiliError as exc:
-        CLIENT.logout()
-        raise ValueError(str(exc.msg))
+    with ACCOUNT_LOCK:
+        require_no_active_task()
+        require_no_browser_login()
+        cookies = CLIENT.parse_cookie_string(raw)
+        try:
+            user = CLIENT.validate_login(cookies)
+        except BiliError as exc:
+            raise ValueError(str(exc.msg)) from exc
+        CLIENT.commit_login(cookies, user)
     log_console("账号已登录：%s" % user.get("uname"))
     h.json(200, {"ok": True, "user": user})
 
 
 def api_logout(h, m, q):
-    CLIENT.logout()
+    with ACCOUNT_LOCK:
+        require_no_active_task()
+        require_no_browser_login()
+        CLIENT.logout()
     h.json(200, {"ok": True})
 
 
 def api_login_browser(h, m, q):
-    h.json(200, {"ok": True, "status": BROWSER.start()})
+    with ACCOUNT_LOCK:
+        require_no_active_task()
+        status = BROWSER.start()
+    h.json(200, {"ok": True, "status": status})
 
 
 def api_login_browser_status(h, m, q):
+    status = BROWSER.status()
+    session = CLIENT.session_snapshot()
     h.json(200, {
         "ok": True,
-        "status": BROWSER.status(),
+        "status": status,
         "available": bool(find_browser()),
-        "logged_in": CLIENT.is_logged_in(),
-        "user": STORE.get("user", {}) or {},
+        "logged_in": session["logged_in"],
+        "user": session["user"],
     })
 
 
 def api_login_browser_cancel(h, m, q):
-    h.json(200, {"ok": True, "status": BROWSER.cancel()})
+    with ACCOUNT_LOCK:
+        status = BROWSER.cancel()
+    h.json(200, {"ok": True, "status": status})
 
 
 def api_parse(h, m, q):
@@ -485,8 +503,15 @@ def api_task_start(h, m, q):
     # 归一化结果写回任务配置，缺观演人与超上限的 ValueError 也由它抛出。
     cfg["buyers"] = normalize_task_buyers(cfg.get("buyers"), cfg.get("buyer"))
     cfg.pop("buyer", None)
-    task = ENGINE.start(cfg)
-    ENGINE.cleanup()
+    # 不排队等待换号完成后再启动旧页面提交的任务；要求用户重新确认。
+    if not ACCOUNT_LOCK.acquire(blocking=False):
+        raise RuntimeError("账号操作正在进行，请完成后重新确认任务")
+    try:
+        require_no_browser_login()
+        task = ENGINE.start(cfg)
+        ENGINE.cleanup()
+    finally:
+        ACCOUNT_LOCK.release()
     log_console("任务启动 %s mode=%s 观演人=%d" % (
         task.id, task.cfg.get("mode"), len(task.cfg.get("buyers") or [])))
     h.json(200, {"ok": True, "task": task.public()})
