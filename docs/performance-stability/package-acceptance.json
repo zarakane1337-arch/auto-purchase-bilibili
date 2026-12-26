@@ -1,0 +1,45 @@
+{
+  "schema": "auto-purchase.package-acceptance/v1",
+  "package": "C:\\Users\\zarak\\Desktop\\auto-purchase\\dist\\auto-purchase-1.0.2.zip",
+  "sha256": "b45363212a73ecac434edfc818d469bd0f3ef326ba9949df0a8708c510e44fb3",
+  "version": "1.0.2",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.2",
+    "cwd": "C:\\Users\\zarak\\Desktop\\auto-purchase"
+  },
+  "checks": [
+    {
+      "name": "archive_layout",
+      "ok": true,
+      "missing": []
+    },
+    {
+      "name": "startup_health",
+      "ok": true,
+      "elapsed_ms": 535.23,
+      "status": 200
+    },
+    {
+      "name": "static_and_session",
+      "ok": true,
+      "page_status": 200
+    },
+    {
+      "name": "safe_failure_and_stop",
+      "ok": true,
+      "safe_status": 200,
+      "safe_response": {
+        "ok": false,
+        "error": "请至少选择一位观演人（从账号同步实名后勾选）"
+      },
+      "stop_status": 200
+    },
+    {
+      "name": "process_exit",
+      "ok": true,
+      "exit_status": 1
+    }
+  ],
+  "ok": true
+}

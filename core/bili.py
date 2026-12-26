@@ -16,7 +16,7 @@ import random
 import re
 from urllib.parse import quote, urlparse
 
-from .httpc import DEFAULT_UA, HostClient, TimeSync
+from .httpc import DEFAULT_UA, HostClient, TimeSync, TRANSIENT_HTTP_STATUS, classify_transport_error
 from .util import mask_phone, now_ms, to_ms
 
 SHOW_HOST = "show.bilibili.com"
@@ -48,14 +48,14 @@ def default_encode() -> str:
 
 
 class BiliError(Exception):
-    def __init__(self, code, msg, raw=None):
+    def __init__(self, code, msg, raw=None, category=None):
         super().__init__(msg)
         self.code = code
         self.msg = msg
         self.raw = raw
         # 失败类别在抛出点就算好：调用方（引擎）据此决定退避还是终止，
         # 不必再认识 errno 与风控文案。
-        self.category = classify_error(code, msg)
+        self.category = category or classify_error(code, msg)
 
 
 # --------------------------------------------------------------------------
@@ -261,7 +261,7 @@ _NEED_MANUAL_KW = ("需要人工", "需人工", "人工处理", "风控验证", 
 CATEGORIES = ("risk", "soldout", "need_manual", "auth", "buyer", "limit", "closed", "retry")
 
 # 「立刻停」的类别：账号失效 / 实名不通过 / 超限购 / 项目已结束，重试没有意义。
-FATAL_CATEGORIES = ("auth", "buyer", "limit", "closed")
+FATAL_CATEGORIES = ("auth", "buyer", "limit", "closed", "unsafe")
 
 # 只有风控类别走指数退避：撞冷却时按普通间隔连撞只会把冷却越撞越长。
 BACKOFF_CATEGORIES = ("risk",)
@@ -310,6 +310,19 @@ def classify_error(code, msg: str) -> str:
     return "retry"
 
 
+def classify_response(status: int, payload=None, *, dangerous: bool = False) -> str | None:
+    """分类 HTTP/格式故障。
+
+    dangerous=True 用于 createV2/pay：响应异常时无法证明服务端未成单，
+    必须安全失败而不是重放危险提交。
+    """
+    if int(status or 0) in TRANSIENT_HTTP_STATUS:
+        return "unsafe" if dangerous else "retry"
+    if not isinstance(payload, dict):
+        return "unsafe" if dangerous else "retry"
+    return None
+
+
 # --------------------------------------------------------------------------
 # 类型化下单结果
 # --------------------------------------------------------------------------
@@ -343,7 +356,7 @@ class OrderFailure:
     """
 
     def __init__(self, category: str, code=None, msg: str = ""):
-        if category not in CATEGORIES:
+        if category not in CATEGORIES and category != "unsafe":
             # 类别拼错会让引擎把它当成可重试类一路重试到超时, 这里当场炸掉。
             raise ValueError("未知失败类别：%r（可用：%s）" % (category, ", ".join(CATEGORIES)))
         self.category = category
@@ -399,6 +412,13 @@ class BiliClient:
         self.api = HostClient(API_HOST, pool_size=4)
         self.ts = TimeSync(self.show)
         self._rng = rng if rng is not None else random.Random()
+
+    def close_all(self) -> None:
+        """中断任务收尾时关闭所有空闲/在途 HTTP 连接。"""
+        for host in (self.show, self.passport, self.api):
+            close = getattr(host, "close_all", None)
+            if callable(close):
+                close()
 
     # ---------- 登录态 ----------
     def cookies(self) -> dict:
@@ -501,10 +521,15 @@ class BiliClient:
         try:
             resp = self.show.get(path, params=params, headers=self._headers(REFERER_DETAIL % project_id))
         except Exception as exc:
-            raise BiliError(-1, "获取项目信息失败（网络）：%s" % exc) from exc
+            fault = getattr(exc, "category", classify_transport_error(exc))
+            raise BiliError(-1, "获取项目信息失败（%s）" % fault, category="retry") from exc
+        if resp.status in TRANSIENT_HTTP_STATUS:
+            raise BiliError(resp.status, "获取项目信息失败（HTTP %s）" % resp.status,
+                            category="retry")
         data = resp.json()
         if not isinstance(data, dict):
-            raise BiliError(-1, "获取项目信息失败（返回非 JSON，HTTP %s）" % resp.status)
+            raise BiliError(-1, "获取项目信息失败（格式异常，HTTP %s）" % resp.status,
+                            category="retry")
         code = data.get("errno", data.get("code", 0))
         if code not in (0, "0"):
             raise BiliError(code, str(data.get("msg") or data.get("message") or "接口返回异常"), data)
@@ -542,8 +567,15 @@ class BiliClient:
                 headers=self._headers(REFERER_DETAIL % project_id),
             )
         except Exception as exc:
-            raise BiliError(-1, "获取实名信息失败（网络）：%s" % exc) from exc
+            fault = getattr(exc, "category", classify_transport_error(exc))
+            raise BiliError(-1, "获取实名信息失败（%s）" % fault, category="retry") from exc
+        if resp.status in TRANSIENT_HTTP_STATUS:
+            raise BiliError(resp.status, "获取实名信息失败（HTTP %s）" % resp.status,
+                            category="retry")
         data = resp.json() or {}
+        if not isinstance(data, dict):
+            raise BiliError(-1, "获取实名信息失败（格式异常，HTTP %s）" % resp.status,
+                            category="retry")
         code = data.get("errno", data.get("code", 0))
         if code not in (0, "0"):
             raise BiliError(code, str(data.get("msg") or "获取实名信息失败"), data)
@@ -665,6 +697,8 @@ class BiliClient:
             resp = self._order_post("/api/ticket/order/prepare", body, project_id)
         except Exception as exc:
             raise BiliError(-1, "prepare 网络异常：%s" % exc) from exc
+        if resp.status in TRANSIENT_HTTP_STATUS:
+            raise BiliError(resp.status, "prepare HTTP %s" % resp.status, category="retry")
         data = resp.json()
         if not isinstance(data, dict):
             raise BiliError(-1, "prepare 返回非 JSON（HTTP %s）：%s" % (resp.status, resp.text()[:120]))
@@ -717,10 +751,17 @@ class BiliClient:
                 {"screen_id": screen_id, "sku_id": sku_id},
             )
         except Exception as exc:
-            raise BiliError(-1, "createV2 网络异常：%s" % exc) from exc
+            fault = getattr(exc, "category", classify_transport_error(exc))
+            # createV2 是危险提交：连接在途时无法知道服务端是否已创建订单。
+            raise BiliError(-1, "createV2 %s，已安全停止（不得重试）" % fault,
+                            category="unsafe") from exc
         data = resp.json()
         if not isinstance(data, dict):
-            raise BiliError(-1, "createV2 返回非 JSON（HTTP %s）" % resp.status)
+            raise BiliError(-1, "createV2 返回格式异常（HTTP %s），已安全停止" % resp.status,
+                            category="unsafe")
+        if resp.status in TRANSIENT_HTTP_STATUS:
+            raise BiliError(resp.status, "createV2 HTTP %s，已安全停止（不得重试）" % resp.status,
+                            category="unsafe")
         return data
 
     def pay(self, project_id: int, order_id, pay_money: int, order_type: int = 1) -> dict:
@@ -741,9 +782,21 @@ class BiliClient:
         return resp.json() or {}
 
     # ---------- 面向引擎的下单入口 ----------
+    def prepare_submission(self, buyers, deliver_cfg: dict | None) -> tuple[list, dict]:
+        """预计算一次重试轮次内不变的下单字段。
+
+        ``prepare`` token 仍按原语义每次请求获取；这里只缓存观演人和联系人
+        的归一化结果，避免每次重试重复构造/校验同一份数据。返回值只包含
+        下单协议内部使用的对象，不改变公开配置或请求字段。
+        """
+        buyer_info = build_buyer_info(buyers)
+        deliver_info = build_deliver_info(
+            deliver_cfg or {}, buyer_info[0] if buyer_info else {})
+        return buyer_info, deliver_info
+
     def submit_order(self, project_id: int, screen_id: int, sku_id: int, count: int,
                      price: int, buyers, deliver_cfg: dict | None, token: str | None = None,
-                     extra: dict | None = None):
+                     extra: dict | None = None, *, _prepared=None):
         """组合 prepare → createV2 → pay，把协议细节全部留在这一层。
 
         buyers 是任务观演人（resolve_buyers 的结果），deliver_cfg 是任务的
@@ -751,10 +804,12 @@ class BiliClient:
         返回 OrderSuccess / OrderFailure，不向调用方抛协议异常。
         """
         count = _int(count, 1)
-        buyer_info = build_buyer_info(buyers)
         try:
-            deliver_info = build_deliver_info(
-                deliver_cfg or {}, buyer_info[0] if buyer_info else {})
+            if _prepared is None:
+                buyer_info, deliver_info = self.prepare_submission(buyers, deliver_cfg)
+            else:
+                # 仅供引擎的内部快路径；不接受外部配置覆盖，保持协议字段来源一致。
+                buyer_info, deliver_info = _prepared
             if not token:
                 prep = self.prepare(project_id, screen_id, sku_id, count, extra=extra)
                 token = str(prep.get("token") or prep.get("prepare_token") or "").strip()

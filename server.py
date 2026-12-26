@@ -185,6 +185,49 @@ class _Tee:
 LOG_HANDLE = None
 LOG_STREAMS = None
 
+# 启动关键路径只负责监听端口和提供 health/index。浏览器探测属于非关键的
+# 可选能力，放到监听成功后的后台线程，避免发行包首次启动被文件系统扫描拖住。
+_STARTUP_DIAGNOSTICS_LOCK = threading.Lock()
+STARTUP_DIAGNOSTICS = {
+    "browser": {"state": "pending", "path": "", "error": ""},
+}
+
+
+def startup_diagnostics() -> dict:
+    """返回脱敏的后台初始化状态，供日志/诊断使用，不包含 Cookie 或令牌。"""
+    with _STARTUP_DIAGNOSTICS_LOCK:
+        return json.loads(json.dumps(STARTUP_DIAGNOSTICS, ensure_ascii=False))
+
+
+def _initialize_noncritical() -> None:
+    """初始化不影响 WebUI 首屏的可选能力。
+
+    失败只记录诊断状态；登录接口仍会在真正点击登录时再次探测浏览器，
+    因而后台探测失败不会改变既有用户流程。
+    """
+    try:
+        path = find_browser()
+        with _STARTUP_DIAGNOSTICS_LOCK:
+            STARTUP_DIAGNOSTICS["browser"] = {
+                "state": "ready" if path else "unavailable",
+                "path": os.path.basename(path) if path else "",
+                "error": "" if path else "未找到 Chrome 或 Edge",
+            }
+    except Exception as exc:  # noqa: BLE001 - 可选初始化不得阻塞服务
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        with _STARTUP_DIAGNOSTICS_LOCK:
+            STARTUP_DIAGNOSTICS["browser"] = {"state": "error", "path": "", "error": detail}
+        log_console("后台初始化失败（browser）：%s" % detail)
+
+
+def start_noncritical_initialization() -> threading.Thread:
+    """在服务已监听后启动一次后台初始化，并返回线程句柄。"""
+    with _STARTUP_DIAGNOSTICS_LOCK:
+        STARTUP_DIAGNOSTICS["browser"] = {"state": "pending", "path": "", "error": ""}
+    worker = threading.Thread(target=_initialize_noncritical, name="startup-background", daemon=True)
+    worker.start()
+    return worker
+
 
 def install_log_mirror(path: str | None = None, max_bytes: int | None = None) -> None:
     """启动时调用一次：stdout/stderr 双写到 app.log，运行中按大小轮转一个 .1。
@@ -792,6 +835,9 @@ def main() -> None:
     print(" 本程序仅供学习参考使用，不得用于商业用途或实际抢票。")
     print(" 与 bilibili 官方无任何关联。后果由使用者自行承担。")
     print("=" * 56, flush=True)
+
+    # 端口已经成功监听后再做可选初始化；health 和首页不等待该线程。
+    start_noncritical_initialization()
 
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()

@@ -1,0 +1,29 @@
+{"utc": "2026-12-26T15:36:28Z", "monotonic_s": 1.9e-05, "event": "start", "duration_s": 0.07200000000000001, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "normal"}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 0.35909, "event": "sample", "elapsed_s": 2.7e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31703040, "python_allocated_bytes": 4069, "python_peak_bytes": 6182}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 0.67548, "event": "sample", "elapsed_s": 0.370916, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31739904, "python_allocated_bytes": 6095, "python_peak_bytes": 146478}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 0.675491, "event": "stop", "outcome": "completed"}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 1.4e-05, "event": "start", "duration_s": 0.01, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "timeout"}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 0.295318, "event": "sample", "elapsed_s": 2e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31744000, "python_allocated_bytes": 3813, "python_peak_bytes": 5926}
+{"utc": "2026-12-26T15:36:29Z", "monotonic_s": 0.295352, "event": "fault", "category": "timeout", "retries": 1, "action": "retry"}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.621024, "event": "sample", "elapsed_s": 0.318861, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31752192, "python_allocated_bytes": 5245, "python_peak_bytes": 145327}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.621036, "event": "stop", "outcome": "completed"}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 9e-06, "event": "start", "duration_s": 0.01, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "network"}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.299902, "event": "sample", "elapsed_s": 1.4e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31760384, "python_allocated_bytes": 3789, "python_peak_bytes": 5902}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.29995, "event": "fault", "category": "network", "retries": 1, "action": "retry"}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.63699, "event": "sample", "elapsed_s": 0.319063, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31760384, "python_allocated_bytes": 5221, "python_peak_bytes": 145271}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 0.637008, "event": "stop", "outcome": "completed"}
+{"utc": "2026-12-26T15:36:30Z", "monotonic_s": 1.4e-05, "event": "start", "duration_s": 0.01, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "http_5xx_429"}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.292089, "event": "sample", "elapsed_s": 1.9e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31764480, "python_allocated_bytes": 4277, "python_peak_bytes": 6390}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.292116, "event": "fault", "category": "http_5xx_429", "retries": 1, "action": "retry"}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.618542, "event": "sample", "elapsed_s": 0.315399, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31764480, "python_allocated_bytes": 5797, "python_peak_bytes": 145823}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.618551, "event": "stop", "outcome": "completed"}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 2.8e-05, "event": "start", "duration_s": 0.01, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "time_sync"}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.311738, "event": "sample", "elapsed_s": 4e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31764480, "python_allocated_bytes": 3949, "python_peak_bytes": 6014}
+{"utc": "2026-12-26T15:36:31Z", "monotonic_s": 0.311765, "event": "fault", "category": "time_sync", "retries": 1, "action": "retry"}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.654597, "event": "sample", "elapsed_s": 0.334763, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31764480, "python_allocated_bytes": 5589, "python_peak_bytes": 145479}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.65461, "event": "stop", "outcome": "completed"}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 1.3e-05, "event": "start", "duration_s": 0.01, "interval_s": 0.001, "sample_interval_s": 0.002, "fault": "malformed"}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.295712, "event": "sample", "elapsed_s": 1.8e-05, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31768576, "python_allocated_bytes": 3925, "python_peak_bytes": 5990}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.295745, "event": "fault", "category": "malformed", "retries": 0, "action": "safe_failed"}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.619017, "event": "sample", "elapsed_s": 0.29575, "threads": 2, "connections": 0, "processes": 1, "rss_bytes": 31768576, "python_allocated_bytes": 5885, "python_peak_bytes": 145759}
+{"utc": "2026-12-26T15:36:32Z", "monotonic_s": 0.619029, "event": "stop", "outcome": "safe_failed"}

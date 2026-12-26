@@ -1,0 +1,247 @@
+{
+  "schema": "auto-purchase.three-hour-soak/v1",
+  "record": "report",
+  "python": "3.14.2",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cwd": "C:\\Users\\zarak\\Desktop\\auto-purchase",
+  "pid": 69284,
+  "duration_hours": 2e-05,
+  "interval_s": 0.001,
+  "sample_interval_s": 0.002,
+  "faults": [
+    "timeout",
+    "network",
+    "http_5xx_429",
+    "time_sync",
+    "malformed"
+  ],
+  "elapsed_s": 3.975,
+  "scenarios": [
+    {
+      "name": "normal",
+      "outcome": "completed",
+      "polls": 1,
+      "retries": 0,
+      "errors": 0,
+      "timeline": [],
+      "samples": [
+        {
+          "elapsed_s": 2.7e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31703040,
+          "python_allocated_bytes": 4069,
+          "python_peak_bytes": 6182
+        },
+        {
+          "elapsed_s": 0.370916,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31739904,
+          "python_allocated_bytes": 6095,
+          "python_peak_bytes": 146478
+        }
+      ],
+      "cleanup_seconds": 0.6042208999861032,
+      "exception": null
+    },
+    {
+      "name": "timeout",
+      "outcome": "completed",
+      "polls": 1,
+      "retries": 1,
+      "errors": 0,
+      "timeline": [
+        {
+          "utc": "2026-12-26T15:36:29Z",
+          "monotonic_s": 0.295352,
+          "event": "fault",
+          "category": "timeout",
+          "retries": 1,
+          "action": "retry"
+        }
+      ],
+      "samples": [
+        {
+          "elapsed_s": 2e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31744000,
+          "python_allocated_bytes": 3813,
+          "python_peak_bytes": 5926
+        },
+        {
+          "elapsed_s": 0.318861,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31752192,
+          "python_allocated_bytes": 5245,
+          "python_peak_bytes": 145327
+        }
+      ],
+      "cleanup_seconds": 0.6112581999623217,
+      "exception": null
+    },
+    {
+      "name": "network",
+      "outcome": "completed",
+      "polls": 1,
+      "retries": 1,
+      "errors": 0,
+      "timeline": [
+        {
+          "utc": "2026-12-26T15:36:30Z",
+          "monotonic_s": 0.29995,
+          "event": "fault",
+          "category": "network",
+          "retries": 1,
+          "action": "retry"
+        }
+      ],
+      "samples": [
+        {
+          "elapsed_s": 1.4e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31760384,
+          "python_allocated_bytes": 3789,
+          "python_peak_bytes": 5902
+        },
+        {
+          "elapsed_s": 0.319063,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31760384,
+          "python_allocated_bytes": 5221,
+          "python_peak_bytes": 145271
+        }
+      ],
+      "cleanup_seconds": 0.6272661999682896,
+      "exception": null
+    },
+    {
+      "name": "http_5xx_429",
+      "outcome": "completed",
+      "polls": 1,
+      "retries": 1,
+      "errors": 0,
+      "timeline": [
+        {
+          "utc": "2026-12-26T15:36:31Z",
+          "monotonic_s": 0.292116,
+          "event": "fault",
+          "category": "http_5xx_429",
+          "retries": 1,
+          "action": "retry"
+        }
+      ],
+      "samples": [
+        {
+          "elapsed_s": 1.9e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31764480,
+          "python_allocated_bytes": 4277,
+          "python_peak_bytes": 6390
+        },
+        {
+          "elapsed_s": 0.315399,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31764480,
+          "python_allocated_bytes": 5797,
+          "python_peak_bytes": 145823
+        }
+      ],
+      "cleanup_seconds": 0.6088035999564454,
+      "exception": null
+    },
+    {
+      "name": "time_sync",
+      "outcome": "completed",
+      "polls": 1,
+      "retries": 1,
+      "errors": 0,
+      "timeline": [
+        {
+          "utc": "2026-12-26T15:36:31Z",
+          "monotonic_s": 0.311765,
+          "event": "fault",
+          "category": "time_sync",
+          "retries": 1,
+          "action": "retry"
+        }
+      ],
+      "samples": [
+        {
+          "elapsed_s": 4e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31764480,
+          "python_allocated_bytes": 3949,
+          "python_peak_bytes": 6014
+        },
+        {
+          "elapsed_s": 0.334763,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31764480,
+          "python_allocated_bytes": 5589,
+          "python_peak_bytes": 145479
+        }
+      ],
+      "cleanup_seconds": 0.6449025999754667,
+      "exception": null
+    },
+    {
+      "name": "malformed",
+      "outcome": "safe_failed",
+      "polls": 0,
+      "retries": 0,
+      "errors": 1,
+      "timeline": [
+        {
+          "utc": "2026-12-26T15:36:32Z",
+          "monotonic_s": 0.295745,
+          "event": "fault",
+          "category": "malformed",
+          "retries": 0,
+          "action": "safe_failed"
+        }
+      ],
+      "samples": [
+        {
+          "elapsed_s": 1.8e-05,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31768576,
+          "python_allocated_bytes": 3925,
+          "python_peak_bytes": 5990
+        },
+        {
+          "elapsed_s": 0.29575,
+          "threads": 2,
+          "connections": 0,
+          "processes": 1,
+          "rss_bytes": 31768576,
+          "python_allocated_bytes": 5885,
+          "python_peak_bytes": 145759
+        }
+      ],
+      "cleanup_seconds": 0.6092800999758765,
+      "exception": null
+    }
+  ],
+  "pass": true
+}

@@ -119,6 +119,12 @@ class BrowserLogin:
             self.state = "idle"
             self.message = "已取消"
         self._kill_browser(stop)
+        thread = self._thread
+        if thread and hasattr(thread, "join") and thread is not threading.current_thread():
+            thread.join(3.0)
+        if thread and hasattr(thread, "is_alive") and thread.is_alive():
+            with self._lock:
+                self.message = "已取消，浏览器线程仍在收尾"
         return self.status()
 
     # ---------- 内部 ----------
@@ -186,7 +192,7 @@ class BrowserLogin:
                     return int(first)
             except OSError:
                 pass
-            time.sleep(0.2)
+            stop.wait(0.2)
         raise RuntimeError("浏览器没有开放调试端口（可能被安全软件拦住了）")
 
     def _pick_target(self, port: int, deadline: float, stop=None) -> str:
@@ -199,7 +205,7 @@ class BrowserLogin:
                 with urllib.request.urlopen(url, timeout=3) as resp:
                     items = json.loads(resp.read().decode("utf-8", "replace"))
             except Exception:
-                time.sleep(0.3)
+                stop.wait(0.3)
                 continue
             pages = [it for it in items if it.get("type") == "page" and it.get("webSocketDebuggerUrl")]
             for it in pages:
@@ -207,7 +213,7 @@ class BrowserLogin:
                     return it["webSocketDebuggerUrl"]
             if pages:
                 return pages[0]["webSocketDebuggerUrl"]
-            time.sleep(0.3)
+            stop.wait(0.3)
         raise RuntimeError("找不到可用的浏览器页面")
 
     def _collect(self, ws: WebSocket) -> dict:
@@ -289,13 +295,13 @@ class BrowserLogin:
                 try:
                     cookies = self._collect(ws)
                 except WSError:
-                    time.sleep(0.5)
+                    stop.wait(0.5)
                     continue
                 last = cookies or last
                 if cookies.get("SESSDATA") and cookies.get("bili_jct"):
                     self._finish(cookies, stop)
                     return
-                time.sleep(1.0)
+                stop.wait(1.0)
 
             self._set_state(stop, "error", "等待登录超时，请重新点击")
         finally:

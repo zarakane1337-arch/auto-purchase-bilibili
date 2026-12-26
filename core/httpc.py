@@ -129,6 +129,26 @@ _CONNECTION_ERRORS = (
     ConnectionAbortedError,
 )
 
+# 传输层的安全预算：只对幂等 GET 使用。POST/下单请求永不在此层重放。
+MAX_SAFE_RETRIES = 5
+TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+class TransportFault(OSError):
+    """带稳定分类的传输故障，供协议层记录而不是解析异常文案。"""
+
+    def __init__(self, category: str, message: str, cause: Exception | None = None):
+        super().__init__(message)
+        self.category = category
+        self.cause = cause
+
+
+def classify_transport_error(exc: BaseException) -> str:
+    """将连接故障归为 timeout/network，避免调用方依赖平台异常文本。"""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    return "network"
+
 
 class HostClient:
     """单个 host 的 keep-alive 连接池 + 简洁的 get/post 门面。
@@ -154,6 +174,7 @@ class HostClient:
         self.pool_size = pool_size
         self.timeout = timeout
         self._pool: list = []
+        self._active: set = set()
         self._lock = threading.Lock()
 
     # ---------- 连接管理 ----------
@@ -219,7 +240,10 @@ class HostClient:
     def close_all(self) -> None:
         with self._lock:
             pool, self._pool = self._pool, []
+            active = list(self._active)
         for c in pool:
+            self._discard(c)
+        for c in active:
             self._discard(c)
 
     # ---------- 请求 ----------
@@ -247,9 +271,11 @@ class HostClient:
         method = method.upper()
         # GET 是幂等的：池中空闲连接被服务端关掉时，重连重试一次是安全的。
         # POST 会产生订单，传输层绝不自动重试。
-        attempts = 2 if method == "GET" else 1
+        attempts = MAX_SAFE_RETRIES + 1 if method == "GET" else 1
         for attempt in range(attempts):
             conn = self._acquire()
+            with self._lock:
+                self._active.add(conn)
             self._apply_timeout(conn, timeout)
             got_response = False
             t0 = time.time()
@@ -272,15 +298,35 @@ class HostClient:
                 else:
                     self._restore_timeout(conn)
                     self._release(conn)
-                return Resp(raw.status, h, rawh, data, elapsed)
+                with self._lock:
+                    self._active.discard(conn)
+                response = Resp(raw.status, h, rawh, data, elapsed)
+                # 429/5xx 是可恢复的读取故障；只重放 GET，且最多五次。
+                # POST 的响应直接交给上层安全失败，绝不猜测服务端是否已处理。
+                if (method == "GET" and raw.status in TRANSIENT_HTTP_STATUS
+                        and attempt + 1 < attempts):
+                    retry_after = 0.0
+                    try:
+                        retry_after = min(2.0, max(0.0, float(h.get("retry-after", 0))))
+                    except (TypeError, ValueError):
+                        pass
+                    time.sleep(retry_after if retry_after else min(0.25, 0.05 * (2 ** attempt)))
+                    continue
+                return response
             except Exception as exc:
                 self._discard(conn)
+                with self._lock:
+                    self._active.discard(conn)
                 retryable = (
                     attempt + 1 < attempts
                     and not got_response
                     and isinstance(exc, _CONNECTION_ERRORS)
                 )
                 if not retryable:
+                    if isinstance(exc, (TimeoutError, socket.timeout)):
+                        raise TransportFault("timeout", "请求超时", exc) from exc
+                    if isinstance(exc, _CONNECTION_ERRORS):
+                        raise TransportFault("network", "连接中断", exc) from exc
                     raise
         raise RuntimeError("unreachable")  # pragma: no cover
 
@@ -311,6 +357,7 @@ class HostClient:
         path: str = "/",
         deadline: float | None = None,
         max_parallel: int | None = None,
+        cancel_event=None,
     ) -> int:
         """并行建立 TLS 连接，减少开抢首包耗时。返回截止前成功预热条数。
 
@@ -320,6 +367,8 @@ class HostClient:
         """
         total = max(0, int(count))
         if total <= 0:
+            return 0
+        if cancel_event is not None and cancel_event.is_set():
             return 0
         if deadline is not None and time.time() >= deadline:
             return 0
@@ -333,7 +382,7 @@ class HostClient:
         active_lock = threading.Lock()
 
         def worker() -> None:
-            while not cancel.is_set():
+            while not cancel.is_set() and not (cancel_event and cancel_event.is_set()):
                 if deadline is not None and time.time() >= deadline:
                     return
                 with state_lock:
@@ -350,14 +399,14 @@ class HostClient:
                     active.add(conn)
                 keep = False
                 try:
-                    if cancel.is_set():
+                    if cancel.is_set() or (cancel_event and cancel_event.is_set()):
                         return
                     head_headers = _default_browser_headers()
                     conn.request("HEAD", path, headers=head_headers)
                     raw = conn.getresponse()
                     raw.read()  # HEAD 没有响应体；读一次兼容错误页
                     expired = (
-                        cancel.is_set()
+                        cancel.is_set() or (cancel_event and cancel_event.is_set())
                         or (deadline is not None and time.time() >= deadline)
                     )
                     if not raw.will_close and not expired:
@@ -415,6 +464,7 @@ class TimeSync:
         self.rtt = 0.0
         self.synced_at = 0.0
         self.rounds = 0
+        self.last_fault = None
         self._lock = threading.Lock()
 
     # ---------- 换算 ----------
@@ -436,6 +486,7 @@ class TimeSync:
     # ---------- 校准 ----------
     def sync(self, rounds: int = 6, budget: float | None = None) -> float:
         samples = []
+        self.last_fault = None
         prev = None
         boundaries = []
         # 总预算用单调时钟：即使某次探测被网络层卡住，也不会把任务启动拖过 8s。
@@ -448,15 +499,18 @@ class TimeSync:
             t0 = time.time()
             try:
                 resp = self.client.get(self.probe_path, timeout=min(5.0, remain))
-            except Exception:
+            except Exception as exc:
+                self.last_fault = classify_transport_error(exc)
                 continue
             t1 = time.time()
             date_hdr = resp.headers.get("date")
             if not date_hdr:
+                self.last_fault = "sync"
                 continue
             try:
                 srv = email.utils.parsedate_to_datetime(date_hdr).timestamp()
             except Exception:
+                self.last_fault = "sync"
                 continue
             mid = (t0 + t1) / 2.0
             rtt = t1 - t0
@@ -469,6 +523,8 @@ class TimeSync:
             prev = (srv, mid, rtt)
 
         if not samples:
+            if self.last_fault is None:
+                self.last_fault = "sync"
             return self.offset
 
         offsets = [s - m for s, m, _ in samples]
@@ -492,4 +548,5 @@ class TimeSync:
             "samples": self.rounds,
             "age_s": round(self.age(), 1) if self.synced_at else None,
             "server_time": int(self.server_now() * 1000),
+            "last_fault": self.last_fault,
         }

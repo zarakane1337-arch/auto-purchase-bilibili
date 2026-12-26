@@ -126,12 +126,12 @@ Wave 3
 | ID | 标题 | 状态 | 优先级 | 依赖 | 覆盖需求 | 文件 |
 |---|---|---|---|---|---|---|
 | SPEC-018 | 建立启动、关键路径与资源基线 | done | P0 | — | FR-1、NFR-1、NFR-4 | [SPEC-018](SPEC-018-performance-baseline.md) |
-| SPEC-019 | 将 WebUI 启动关键路径控制在一秒内 | draft | P0 | SPEC-018 | FR-2、FR-7、FR-8 | [SPEC-019](SPEC-019-startup-under-one-second.md) |
+| SPEC-019 | 将 WebUI 启动关键路径控制在一秒内 | in-progress | P0 | SPEC-018 | FR-2、FR-7、FR-8 | [SPEC-019](SPEC-019-startup-under-one-second.md) |
 | SPEC-020 | 降低抢票关键路径延迟并保持时序兼容 | draft | P0 | SPEC-018 | FR-3、FR-8、NFR-1 | [SPEC-020](SPEC-020-critical-path-latency.md) |
-| SPEC-021 | 实现任务停止后的有界收尾与资源释放 | draft | P0 | SPEC-018 | FR-4、FR-5、NFR-2、NFR-4 | [SPEC-021](SPEC-021-bounded-shutdown.md) |
-| SPEC-022 | 统一网络故障分类、重试预算与安全恢复 | draft | P0 | SPEC-018、SPEC-021 | FR-6、NFR-2、NFR-3 | [SPEC-022](SPEC-022-network-recovery.md) |
-| SPEC-023 | 完成三小时轮询稳定性与故障注入验证 | draft | P1 | SPEC-021、SPEC-022 | FR-5、FR-6、NFR-1、NFR-4 | [SPEC-023](SPEC-023-three-hour-soak.md) |
-| SPEC-024 | 完成 Windows 11 发行包端到端验收 | draft | P1 | SPEC-019、021、022、023 | FR-7、FR-8、NFR-5 | [SPEC-024](SPEC-024-win11-package-acceptance.md) |
+| SPEC-021 | 实现任务停止后的有界收尾与资源释放 | done | P0 | SPEC-018 | FR-4、FR-5、NFR-2、NFR-4 | [SPEC-021](SPEC-021-bounded-shutdown.md) |
+| SPEC-022 | 统一网络故障分类、重试预算与安全恢复 | done | P0 | SPEC-018、SPEC-021 | FR-6、NFR-2、NFR-3 | [SPEC-022](SPEC-022-network-recovery.md) |
+| SPEC-023 | 完成三小时轮询稳定性与故障注入验证 | in-progress | P1 | SPEC-021、SPEC-022 | FR-5、FR-6、NFR-1、NFR-4 | [SPEC-023](SPEC-023-three-hour-soak.md) |
+| SPEC-024 | 完成 Windows 11 发行包端到端验收 | done | P1 | SPEC-019、021、022、023 | FR-7、FR-8、NFR-5 | [SPEC-024](SPEC-024-win11-package-acceptance.md) |
 
 ### 需求覆盖
 
@@ -165,5 +165,5 @@ Wave 5: SPEC-024
 
 - SPEC-018 已完成且无前置依赖，状态为 `done`。
 - SPEC-019～021 依赖基线，当前保持 `draft`，待 SPEC-018 完成后激活。
-- SPEC-022 有“不可恢复响应异常的安全失败状态”未决问题，保持 `draft`。
+- SPEC-022 已按安全失败语义完成；危险提交异常不自动重放。
 - SPEC-023～024 依赖前置实现/验证，保持 `draft`。

@@ -61,6 +61,7 @@ def startup(args: argparse.Namespace) -> int:
     command = args.command or [sys.executable, str(ROOT / "server.py"), "--port", "{port}", "--no-browser"]
     emit(meta("startup"))
     emit({"record": "definition", "start": "child_process_created", "end": "GET /api/health 200 and GET / 200", "repetitions": args.repeat, "probe_timeout_s": args.timeout})
+    durations = []
     for sample in range(1, args.repeat + 1):
         port = args.port if args.command else free_port()
         cmd = [str(x).replace("{port}", str(port)) for x in command]
@@ -84,6 +85,8 @@ def startup(args: argparse.Namespace) -> int:
             ok = health == 200 and page == 200
             if not ok:
                 error = "probe_timeout"
+            else:
+                durations.append(elapsed)
         finally:
             terminate(proc, args.stop_timeout)
             if proc.stdout:
@@ -93,6 +96,17 @@ def startup(args: argparse.Namespace) -> int:
         emit({"record": "sample", "name": "startup", "sample": sample, "elapsed_ms": round(elapsed, 3), "health_status": health, "page_status": page, "ok": error is None, "exit_status": proc.returncode})
         if error:
             emit({"record": "error", "sample": sample, "error": error})
+    if durations:
+        emit({
+            "record": "summary",
+            "name": "startup",
+            "count": len(durations),
+            "min_ms": round(min(durations), 3),
+            "median_ms": round(statistics.median(durations), 3),
+            "max_ms": round(max(durations), 3),
+            "target_ms": 1000,
+            "target_pass": max(durations) <= 1000,
+        })
     return 0
 
 
@@ -118,32 +132,45 @@ def terminate(proc: subprocess.Popen, timeout: float) -> None:
 
 def critical(args: argparse.Namespace) -> int:
     emit(meta("critical-path"))
-    emit({"record": "definition", "start_event": args.start_event, "end_event": args.end_event, "input": str(args.trace), "units": "milliseconds", "same_trace_schema": "JSONL records with event and monotonic_ns"})
-    values = []
-    with args.trace.open(encoding="utf-8") as fh:
-        for line_no, line in enumerate(fh, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-                event = row.get("event")
-                stamp = int(row["monotonic_ns"])
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-                emit({"record": "error", "line": line_no, "error": f"invalid_trace:{exc}"})
-                return 2
-            if event == args.start_event:
-                values.append([stamp, None])
-            elif event == args.end_event and values and values[-1][1] is None:
-                values[-1][1] = stamp
-    durations = [(end - start) / 1_000_000 for start, end in values if end is not None and end >= start]
+    emit({"record": "definition", "start_event": args.start_event, "end_event": args.end_event, "input": str(args.trace), "baseline_input": str(args.baseline_trace) if args.baseline_trace else None, "units": "milliseconds", "same_trace_schema": "JSONL records with event and monotonic_ns"})
+
+    def read_values(path: Path) -> list[float] | None:
+        values = []
+        with path.open(encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    event = row.get("event")
+                    stamp = int(row["monotonic_ns"])
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    emit({"record": "error", "line": line_no, "error": f"invalid_trace:{exc}", "input": str(path)})
+                    return None
+                if event == args.start_event:
+                    values.append([stamp, None])
+                elif event == args.end_event and values and values[-1][1] is None:
+                    values[-1][1] = stamp
+        return [(end - start) / 1_000_000 for start, end in values if end is not None and end >= start]
+
+    durations = read_values(args.trace)
+    if durations is None:
+        return 2
     for index, value in enumerate(durations, 1):
         emit({"record": "sample", "name": "critical-path", "sample": index, "elapsed_ms": round(value, 3), "ok": True})
     if not durations:
         emit({"record": "error", "error": "no_complete_event_pair"})
         return 2
-    ordered = sorted(durations)
     median = statistics.median(durations)
-    emit({"record": "summary", "name": "critical-path", "count": len(durations), "min_ms": round(min(durations), 3), "median_ms": round(median, 3), "max_ms": round(max(durations), 3)})
+    summary = {"record": "summary", "name": "critical-path", "count": len(durations), "min_ms": round(min(durations), 3), "median_ms": round(median, 3), "max_ms": round(max(durations), 3)}
+    if args.baseline_trace:
+        baseline = read_values(args.baseline_trace)
+        if baseline is None or not baseline:
+            emit({"record": "error", "error": "no_complete_baseline_event_pair"})
+            return 2
+        base_median = statistics.median(baseline)
+        summary.update({"baseline_count": len(baseline), "baseline_median_ms": round(base_median, 3), "delta_ms": round(base_median - median, 3), "improvement_percent": round((base_median - median) / base_median * 100, 2) if base_median else None, "target_min_ms": 10, "target_max_ms": 50, "target_pass": 10 <= base_median - median <= 50})
+    emit(summary)
     return 0
 
 
@@ -198,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=startup)
     p = sub.add_parser("critical-path", help="从 JSONL 事件轨迹计算同口径延迟")
     p.add_argument("trace", type=Path)
+    p.add_argument("--baseline-trace", type=Path, help="可选：同口径优化前轨迹，用于计算 delta/target_pass")
     p.add_argument("--start-event", default="critical.start")
     p.add_argument("--end-event", default="critical.end")
     p.set_defaults(func=critical)

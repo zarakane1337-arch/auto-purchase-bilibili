@@ -33,6 +33,7 @@ MODES = ("timed", "now", "monitor")
 
 # 等待期间每隔这么久补一次 3 轮对时；offset 变了要立刻重算开抢 deadline。
 RESYNC_INTERVAL_S = 45.0
+SHUTDOWN_TIMEOUT_S = 30.0
 
 # 重试 / 轮询间隔的默认随机抖动比例（±30%）：避免「恒定间隔」这类机器特征。
 # 可在任务配置里用 jitter 覆盖（0 表示关闭抖动）。风控指数退避不参与抖动。
@@ -103,6 +104,13 @@ class Task:
         self.finished_at = 0
         self.stop_flag = threading.Event()
         self.thread: threading.Thread | None = None
+        # 任务拥有的后台资源。收尾时只等待/诊断本任务创建的线程，避免
+        # daemon 预热线程跨任务累积而无法解释。
+        self.worker_threads: list[threading.Thread] = []
+        self.stop_requested_at = 0
+        self.shutdown_deadline = 0.0
+        self.residual_resources: list[str] = []
+        self.cleanup_done = False
 
     def public(self) -> dict:
         return {
@@ -118,6 +126,10 @@ class Task:
             "fire_at": self.fire_at,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
+            "stop_requested_at": self.stop_requested_at,
+            "shutdown_deadline": self.shutdown_deadline,
+            "cleanup_done": self.cleanup_done,
+            "residual_resources": list(self.residual_resources),
             "project_id": self.cfg.get("project_id"),
             "screen_id": self.cfg.get("screen_id"),
             "sku_id": self.cfg.get("sku_id"),
@@ -292,8 +304,38 @@ class Engine:
             task = self._tasks.get(tid)
         if not task:
             return False
+        if task.status in ("success", "failed", "stopped") and not (task.thread and task.thread.is_alive()):
+            return True
+        task.stop_requested_at = self.clock.now_ms()
+        task.shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
         task.stop_flag.set()
+        # 关闭本次任务使用的池化连接，令在途网络请求尽快返回；不存在该
+        # 能力的测试桩/旧客户端保持兼容。关闭失败只记录诊断，不阻止收尾。
+        self._interrupt_client(task)
+        thread = task.thread
+        if thread and thread is not threading.current_thread():
+            thread.join(max(0.0, task.shutdown_deadline - time.monotonic()))
+        if thread and thread.is_alive():
+            task.residual_resources.append("task-thread:%s" % thread.name)
         return True
+
+    @staticmethod
+    def _interrupt_client(task: Task) -> None:
+        cli = getattr(task, "client", None)
+        if cli is None:
+            return
+        cancel = getattr(cli, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+        close_all = getattr(cli, "close_all", None)
+        if callable(close_all):
+            try:
+                close_all()
+            except Exception:
+                pass
 
     def get(self, tid: str):
         with self._lock:
@@ -333,6 +375,7 @@ class Engine:
         cli = self.client
         log = lambda m, lv="info": self._emit(task, m, lv)
 
+        task.client = cli
         try:
             self._set_status(task, "preparing", "校准时间与账号状态")
             if not cli.is_logged_in():
@@ -405,6 +448,8 @@ class Engine:
             self._finish(task, "failed", str(exc), log)
         except Exception as exc:  # noqa: BLE001
             self._finish(task, "failed", "异常：%s: %s" % (type(exc).__name__, exc), log)
+        finally:
+            self._cleanup_task(task)
 
     def _finish(self, task: Task, status: str, detail: str, log) -> None:
         if status == "failed" and task.stop_flag.is_set():
@@ -412,6 +457,21 @@ class Engine:
         task.finished_at = self.clock.now_ms()
         self._set_status(task, status, detail)
         log(detail, "error" if status == "failed" else "info")
+
+    def _cleanup_task(self, task: Task) -> None:
+        """统一收尾：等待任务拥有的后台线程，并暴露无法收回的资源。"""
+        deadline = task.shutdown_deadline or (time.monotonic() + SHUTDOWN_TIMEOUT_S)
+        for thread in list(task.worker_threads):
+            if thread is threading.current_thread():
+                continue
+            remain = max(0.0, deadline - time.monotonic())
+            if remain:
+                thread.join(remain)
+            if thread.is_alive():
+                task.residual_resources.append("worker-thread:%s" % thread.name)
+        task.cleanup_done = not task.residual_resources
+        if task.residual_resources:
+            self._emit(task, "收尾超时，残留资源：%s" % ", ".join(task.residual_resources), "warn")
 
     def _sleep(self, task: Task, seconds: float) -> bool:
         """可被停止打断的等待；返回 False 表示已经收到停止指令。
@@ -424,6 +484,19 @@ class Engine:
         if seconds > 0:
             self.clock.sleep(seconds, task.stop_flag)
         return not task.stop_flag.is_set()
+
+    @staticmethod
+    def _prewarm(show, count, *, path, deadline, max_parallel, cancel_event):
+        """调用可取消预热；兼容旧 HostClient/测试桩签名。"""
+        try:
+            return show.prewarm(count, path=path, deadline=deadline,
+                                max_parallel=max_parallel,
+                                cancel_event=cancel_event)
+        except TypeError as exc:
+            if "cancel_event" not in str(exc):
+                raise
+            return show.prewarm(count, path=path, deadline=deadline,
+                                max_parallel=max_parallel)
 
     def _jitter(self, seconds: float, ratio: float) -> float:
         """给固定间隔加 ±ratio 的随机抖动；ratio<=0 时原样返回，便于测试关闭抖动。"""
@@ -471,12 +544,10 @@ class Engine:
                 count = int(cfg["concurrency"]) * 3
                 log("预热连接（%d 条，开抢前 100ms 截止）…" % count)
                 try:
-                    done = self.client.show.prewarm(
-                        count,
-                        path="/",
-                        deadline=target_local - 0.1,
-                        max_parallel=count,
-                    )
+                    done = self._prewarm(self.client.show, count,
+                                         path="/", deadline=target_local - 0.1,
+                                         max_parallel=count,
+                                         cancel_event=task.stop_flag)
                     if done >= count:
                         log("预热完成 %d/%d" % (done, count))
                     else:
@@ -498,12 +569,10 @@ class Engine:
 
         def background_prewarm() -> None:
             try:
-                done = self.client.show.prewarm(
-                    count,
-                    path="/",
-                    deadline=self.clock.now() + 2.0,
-                    max_parallel=count,
-                )
+                done = self._prewarm(self.client.show, count,
+                                     path="/", deadline=self.clock.now() + 2.0,
+                                     max_parallel=count,
+                                     cancel_event=task.stop_flag)
                 if done >= count:
                     log("后台预热完成 %d/%d" % (done, count))
                 else:
@@ -512,11 +581,13 @@ class Engine:
                 log("后台预热失败（不影响下单）：%s" % exc, "warn")
 
         # 守护线程：即使预热卡住，也不会拖住首单或阻止任务收尾。
-        threading.Thread(
+        prewarm_thread = threading.Thread(
             target=background_prewarm,
             daemon=True,
             name="prewarm-%s" % task.id,
-        ).start()
+        )
+        task.worker_threads.append(prewarm_thread)
+        prewarm_thread.start()
         self._set_status(task, "firing", "立刻开抢")
         self._fire(task, ctx, log)
 
@@ -629,6 +700,17 @@ class Engine:
         fatal = threading.Event()
         counters = {"fail": 0}
 
+        # 观演人/联系人在同一轮重试中不变。真实客户端提供内部快路径，
+        # 将归一化和格式校验移出 worker 热点；测试桩/旧兼容客户端继续走
+        # 原 submit_order 调用面，不改变用户可见 API。
+        prepared = None
+        prepare_submission = getattr(cli, "prepare_submission", None)
+        if callable(prepare_submission):
+            try:
+                prepared = prepare_submission(buyers, cfg)
+            except ValueError as exc:
+                return self._finish(task, "failed", str(exc), log)
+
         def backoff(category: str) -> float:
             """风控类别按指数退避（1s→2s→4s→8s→10s 封顶），其余按 retry_s。
 
@@ -667,8 +749,12 @@ class Engine:
                     res = None
                     if not blocked:
                         try:
+                            submit_kwargs = {"extra": extra}
+                            if prepared is not None:
+                                submit_kwargs["_prepared"] = prepared
                             res = cli.submit_order(
-                                pid, sid, sku_id, count, price, buyers, cfg, extra=extra,
+                                pid, sid, sku_id, count, price, buyers, cfg,
+                                **submit_kwargs,
                             )
                         except BiliError as exc:
                             # 正常路径下 submit_order 只回类型化结果，这里只是兜底。
