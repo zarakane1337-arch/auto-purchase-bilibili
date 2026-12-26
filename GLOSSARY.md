@@ -81,3 +81,21 @@ _Avoid_: 配置目录, 缓存目录, 用户目录
 **随附运行时 (Bundled Runtime)**:
 便携实例内 `runtime\` 下的 Python 3.14 embeddable 解释器,`python314._pth` 把 `..`(实例根)加入 `sys.path`,因此 `run.bat`、`server.py` 与 `core\` 都在实例根平级。
 _Avoid_: 内置 Python, 便携 Python, 独立环境
+
+## v1.0.3 发布与验证
+
+**性能基线 (Performance Baseline)**:
+对启动耗时、关键路径延迟、资源使用和受控停止行为建立的可重复测量基线；用于比较版本变化，不代表真实平台接口性能。
+_Avoid_: 线上性能承诺, 抢票成功率
+
+**网络恢复 (Network Recovery)**:
+传输层在连接中断、超时或可重试响应后，按既定退避与连接复用策略恢复请求的行为；不等同于绕过平台限制。
+_Avoid_: 无限重试, 风控绕过
+
+**发行包验收 (Package Acceptance)**:
+对便携 ZIP 执行布局、启动 health、静态页面、未授权安全失败、停止入口和进程退出检查的本地门禁。
+_Avoid_: 真实购票验收, 平台线上验收
+
+**v1.0.3 发行包**:
+`dist/auto-purchase-1.0.3.zip`，基于 `V1.0.3` 标签构建，随附 Python 3.14.2 embeddable 运行时；校验值见 `dist/auto-purchase-1.0.3.zip.sha256`。
+_Avoid_: 安装程序, 含用户 data 的备份

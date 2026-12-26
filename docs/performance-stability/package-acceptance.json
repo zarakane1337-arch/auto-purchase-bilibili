@@ -1,7 +1,7 @@
 {
   "schema": "auto-purchase.package-acceptance/v1",
   "package": "C:\\Users\\zarak\\Desktop\\auto-purchase\\dist\\auto-purchase-1.0.3.zip",
-  "sha256": "08a2683995aab8cdf059e12e48977b6292859fe5cda4273ffc27ddb906925e7a",
+  "sha256": "c1c8330fa537ccd25e8e14d629cbc3c4c12e77cbb9da761d9c480de510f0055a",
   "version": "1.0.3",
   "environment": {
     "platform": "Windows-11-10.0.26300-SP0",
