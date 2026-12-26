@@ -1,8 +1,8 @@
 {
   "schema": "auto-purchase.package-acceptance/v1",
-  "package": "C:\\Users\\zarak\\Desktop\\auto-purchase\\dist\\auto-purchase-1.0.2.zip",
-  "sha256": "b45363212a73ecac434edfc818d469bd0f3ef326ba9949df0a8708c510e44fb3",
-  "version": "1.0.2",
+  "package": "C:\\Users\\zarak\\Desktop\\auto-purchase\\dist\\auto-purchase-1.0.3.zip",
+  "sha256": "08a2683995aab8cdf059e12e48977b6292859fe5cda4273ffc27ddb906925e7a",
+  "version": "1.0.3",
   "environment": {
     "platform": "Windows-11-10.0.26300-SP0",
     "python": "3.14.2",
@@ -17,7 +17,7 @@
     {
       "name": "startup_health",
       "ok": true,
-      "elapsed_ms": 535.23,
+      "elapsed_ms": 545.265,
       "status": 200
     },
     {
