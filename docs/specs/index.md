@@ -118,3 +118,52 @@ Wave 3
 - [x] SPEC-012 已完成并更新实现记录。
 - [x] SPEC-001～012 全部完成，本轮票据收口。
 - [x] SPEC-009 的真实 pay_url 样本仍是非阻断项；当前按 `bilibili.com` 子域白名单并安全回落。
+
+## 性能与稳定性优化票据（2026-12-26）
+
+本组票据来源于 [performance-stability/requirements.md](../performance-stability/requirements.md)、[architecture.md](../performance-stability/architecture.md) 和 [decisions.md](../performance-stability/decisions.md)。编号从 SPEC-018 延续，旧票据不覆盖、不复用。
+
+| ID | 标题 | 状态 | 优先级 | 依赖 | 覆盖需求 | 文件 |
+|---|---|---|---|---|---|---|
+| SPEC-018 | 建立启动、关键路径与资源基线 | done | P0 | — | FR-1、NFR-1、NFR-4 | [SPEC-018](SPEC-018-performance-baseline.md) |
+| SPEC-019 | 将 WebUI 启动关键路径控制在一秒内 | draft | P0 | SPEC-018 | FR-2、FR-7、FR-8 | [SPEC-019](SPEC-019-startup-under-one-second.md) |
+| SPEC-020 | 降低抢票关键路径延迟并保持时序兼容 | draft | P0 | SPEC-018 | FR-3、FR-8、NFR-1 | [SPEC-020](SPEC-020-critical-path-latency.md) |
+| SPEC-021 | 实现任务停止后的有界收尾与资源释放 | draft | P0 | SPEC-018 | FR-4、FR-5、NFR-2、NFR-4 | [SPEC-021](SPEC-021-bounded-shutdown.md) |
+| SPEC-022 | 统一网络故障分类、重试预算与安全恢复 | draft | P0 | SPEC-018、SPEC-021 | FR-6、NFR-2、NFR-3 | [SPEC-022](SPEC-022-network-recovery.md) |
+| SPEC-023 | 完成三小时轮询稳定性与故障注入验证 | draft | P1 | SPEC-021、SPEC-022 | FR-5、FR-6、NFR-1、NFR-4 | [SPEC-023](SPEC-023-three-hour-soak.md) |
+| SPEC-024 | 完成 Windows 11 发行包端到端验收 | draft | P1 | SPEC-019、021、022、023 | FR-7、FR-8、NFR-5 | [SPEC-024](SPEC-024-win11-package-acceptance.md) |
+
+### 需求覆盖
+
+| 需求 | 票据 |
+|---|---|
+| FR-1 | SPEC-018 |
+| FR-2 | SPEC-019 |
+| FR-3 | SPEC-020 |
+| FR-4 | SPEC-021 |
+| FR-5 | SPEC-021、SPEC-023 |
+| FR-6 | SPEC-022、SPEC-023 |
+| FR-7 | SPEC-019、SPEC-024 |
+| FR-8 | SPEC-019、SPEC-020、SPEC-024 |
+| NFR-1 | SPEC-018、SPEC-020、SPEC-023 |
+| NFR-2 | SPEC-021、SPEC-022 |
+| NFR-3 | SPEC-022 |
+| NFR-4 | SPEC-018、SPEC-021、SPEC-023 |
+| NFR-5 | SPEC-024 |
+
+### 建议实施顺序
+
+```text
+Wave 1: SPEC-018
+Wave 2: SPEC-019、SPEC-020、SPEC-021
+Wave 3: SPEC-022
+Wave 4: SPEC-023
+Wave 5: SPEC-024
+```
+
+### 就绪状态说明
+
+- SPEC-018 已完成且无前置依赖，状态为 `done`。
+- SPEC-019～021 依赖基线，当前保持 `draft`，待 SPEC-018 完成后激活。
+- SPEC-022 有“不可恢复响应异常的安全失败状态”未决问题，保持 `draft`。
+- SPEC-023～024 依赖前置实现/验证，保持 `draft`。
